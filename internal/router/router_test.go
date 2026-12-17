@@ -533,3 +533,50 @@ func TestInteractivePreemptsBatch(t *testing.T) {
 		t.Errorf("preemptions: %v", v)
 	}
 }
+
+// TestHeadersFromAProxy sends what LiteLLM sends when it passes on the client's
+// own headers next to the ones it sets.
+func TestHeadersFromAProxy(t *testing.T) {
+	e := start(t, opts{minWorkers: 1, maxWorkers: 1, slots: 2, decode: 2000})
+	e.waitWorkers(1)
+	send := func(users, prios []string) *http.Response {
+		raw, _ := json.Marshal(chat("hello", 5, false))
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+e.API+"/v1/chat/completions", bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer sesame")
+		for _, u := range users {
+			req.Header.Add("X-HTC-User", u)
+		}
+		for _, p := range prios {
+			req.Header.Add("X-HTC-Priority", p)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	for _, prios := range [][]string{{"interactive", "batch"}, {"interactive, batch"}} {
+		before := e.metric(`htc_llm_requests_total{api="chat",class="batch",code="200",model="test-model"}`)
+		if resp := send([]string{"alice"}, prios); resp.StatusCode != 200 {
+			t.Fatalf("%q: %d %s", prios, resp.StatusCode, read(t, resp))
+		} else {
+			read(t, resp)
+		}
+		if e.metric(`htc_llm_requests_total{api="chat",class="batch",code="200",model="test-model"}`) != before+1 {
+			t.Errorf("%q was not batch:\n%s", prios, e.get(e.Admin, "/metrics"))
+		}
+	}
+	if resp := send([]string{"alice", "alice"}, nil); resp.StatusCode != 200 {
+		t.Errorf("the same user twice: %d %s", resp.StatusCode, read(t, resp))
+	} else {
+		read(t, resp)
+	}
+	if resp := send([]string{"alice", "mallory"}, nil); resp.StatusCode != 400 {
+		t.Errorf("two users: %d %s", resp.StatusCode, read(t, resp))
+	} else {
+		read(t, resp)
+	}
+}
