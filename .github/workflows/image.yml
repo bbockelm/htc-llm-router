@@ -29,9 +29,11 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository }}
+          # main-<timestamp> sorts, for Flux image policies.
           tags: |
             type=sha,prefix=sha-
             type=ref,event=branch
+            type=raw,value=main-{{date 'YYYYMMDDHHmmss'}},enable={{is_default_branch}}
             type=semver,pattern={{version}}
       - run: echo "version=$(git describe --tags --always)" >> "$GITHUB_OUTPUT"
         id: version
