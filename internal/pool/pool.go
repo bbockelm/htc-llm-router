@@ -10,8 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/bbockelm/htc-llm-router/internal/tunnel"
 )
 
 // State is a job's state.
@@ -36,6 +34,8 @@ type Job struct {
 	StartedAt time.Time
 	// Reason is the hold reason.
 	Reason string
+	// ExitCode is a finished job's exit code.
+	ExitCode int
 }
 
 // Spec describes a worker to start.
@@ -104,6 +104,10 @@ func Description(s Spec) (string, error) {
 			p("universe = vanilla")
 		}
 	}
+	// The executable is the worker, not the image's entry point.
+	if !lower["docker_override_entrypoint"] && !lower["+dockeroverrideentrypoint"] {
+		p("docker_override_entrypoint = true")
+	}
 	p("executable = %s", binaryName)
 	p("arguments = -bootstrap %s", bootstrapName)
 	inputs := bootstrapName
@@ -117,9 +121,9 @@ func Description(s Spec) (string, error) {
 	p("output = worker.out")
 	p("error = %s", stderrName)
 	p("kill_sig = SIGTERM")
-	// A worker reports over its connection. One that never had one stays until
-	// the router has fetched its stderr.
-	p("leave_in_queue = JobStatus == 4 && ExitCode =?= %d && time() - EnteredCurrentStatus < 86400", tunnel.ExitUnreachable)
+	// A worker reports over its connection. One that failed stays until the
+	// router has fetched its stderr.
+	p("leave_in_queue = JobStatus == 4 && ExitCode =!= 0 && time() - EnteredCurrentStatus < 86400")
 	if !lower["priority"] {
 		p("priority = %d", s.Priority)
 	}

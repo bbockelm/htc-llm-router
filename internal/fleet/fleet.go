@@ -473,8 +473,12 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 	}
 	f.mu.Lock()
 	for _, j := range jobs {
-		if f.workers[j.WorkerID] == nil && j.State != pool.Done {
+		switch {
+		case f.workers[j.WorkerID] != nil:
+		case j.State != pool.Done:
 			remove["not known to the router"] = append(remove["not known to the router"], j.ID)
+		default:
+			remove["finished"] = append(remove["finished"], j.ID)
 		}
 	}
 	for id, w := range f.workers {
@@ -485,9 +489,15 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 			if w.conn == nil || w.removing {
 				forget = append(forget, id)
 			}
+			if ok && w.connected {
+				remove["finished"] = append(remove["finished"], j.ID)
+			}
 			if !w.connected && !w.removing {
 				if ok && j.Machine != "" {
 					w.job.Machine = j.Machine
+				}
+				if ok {
+					w.job.ExitCode = j.ExitCode
 				}
 				failures = append(failures, failure{w, w.job.Machine, "connect", ok})
 			}
@@ -556,6 +566,7 @@ func (f *Fleet) postMortem(ctx context.Context, w *member, machine string, ended
 		log.Error("worker never connected")
 		return
 	}
+	log = log.With("exit_code", w.job.ExitCode)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	text, err := f.pool.Log(ctx, w.JobID)
