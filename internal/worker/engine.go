@@ -130,7 +130,7 @@ func (e *engine) waitReady(ctx context.Context) error {
 func (e *engine) healthy(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.base.JoinPath(e.health).String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.base.ResolveReference(&url.URL{Path: e.health}).String(), nil)
 	if err != nil {
 		return false
 	}

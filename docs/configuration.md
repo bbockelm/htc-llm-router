@@ -78,7 +78,7 @@ condor_status -any -constraint 'MyType == "LLMRouter"' -af Name LLMRouterURL LLM
 | Knob | Default | |
 |---|---|---|
 | `LLM_ROUTER_WORKER_LISTEN` | | Port workers connect to |
-| `LLM_ROUTER_WORKER_ADVERTISE` | | list. `host:port` workers dial to reach it |
+| `LLM_ROUTER_WORKER_ADVERTISE` | | list. `host:port` workers dial to reach it. Workers send the host name as the TLS server name, so a TLS-passthrough proxy can route on it |
 | `CCB_ADDRESS` | | list. Connection brokers to register with when workers cannot reach the router, as for any daemon. Port 9618 if none is given |
 | `LLM_ROUTER_WORKER_CCB_TOKEN_FILE` | | path. IDTOKEN with READ authorization, given to workers for the broker |
 | `LLM_ROUTER_WORKER_BINARIES` | | words. `platform=path` for each GOOS/GOARCH, e.g. `linux/arm64=/usr/libexec/htc-llm-router/htc-llm-worker-linux-arm64` |
