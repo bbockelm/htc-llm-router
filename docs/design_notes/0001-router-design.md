@@ -359,7 +359,11 @@ Caching or PelicanFS would change only this section.
   its documentation.
 - No GPU, no Linux execute machine and no Pelican transfer has been involved; tests
   use `file://`.
-- LiteLLM has not been run against it.
+- LiteLLM has not been run against it. Its header forwarding was checked with
+  v1.106.4 and an echo server: `add_user_information_to_llm_headers` only takes
+  effect for models in `model_group_settings.forward_client_headers_to_llm_api`,
+  which also pass on the client's own `x-*` headers. A client's
+  `X-HTC-Priority` then arrives next to LiteLLM's.
 - A `condor_master` started as root runs the router as the `condor` user, whose
   workers then belong to `condor`. Whether a schedd accepts those jobs has not
   been tried.

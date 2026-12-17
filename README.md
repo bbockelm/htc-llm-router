@@ -61,8 +61,10 @@ Set `LLM_ROUTER_API_KEY_FILE`. Without it, anyone who can connect can use any us
 
 | | |
 |---|---|
-| `X-HTC-User` (`LLM_ROUTER_USER_HEADERS`) | The user to account to. Required unless `LLM_ROUTER_DEFAULT_USER` is set. |
-| `X-HTC-Priority` (`LLM_ROUTER_PRIORITY_HEADER`) | `interactive` or `batch` |
+| `X-HTC-User` (`LLM_ROUTER_USER_HEADERS`) | The user to account to. Required unless `LLM_ROUTER_DEFAULT_USER` is set. A header naming two users is refused. |
+| `X-HTC-Priority` (`LLM_ROUTER_PRIORITY_HEADER`) | `interactive` or `batch`. Of several values, the least urgent. |
+
+Behind LiteLLM, see [examples/litellm.yaml](examples/litellm.yaml).
 
 The response has `X-HTC-Queue-Ms`, `X-HTC-Attempts` and `X-HTC-Request-Id`.
 

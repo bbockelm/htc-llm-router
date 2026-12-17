@@ -33,9 +33,9 @@ Types:
 | `LLM_ROUTER_METRICS_LISTEN` | `127.0.0.1:9090` | `/metrics` and `/status` |
 | `LLM_ROUTER_API_TLS_CERT`, `_API_TLS_KEY` | | path. Serve the client API over TLS |
 | `LLM_ROUTER_API_KEY_FILE` | | path. Bearer keys the front end presents, one per line. Without it anyone who can connect can use any user name |
-| `LLM_ROUTER_USER_HEADERS` | `X-HTC-User` | list. Headers naming the user, tried in order |
+| `LLM_ROUTER_USER_HEADERS` | `X-HTC-User` | list. Headers naming the user, tried in order. A header naming two users is refused |
 | `LLM_ROUTER_DEFAULT_USER` | | User for requests without one |
-| `LLM_ROUTER_PRIORITY_HEADER` | `X-HTC-Priority` | Header with `interactive` or `batch` |
+| `LLM_ROUTER_PRIORITY_HEADER` | `X-HTC-Priority` | Header with `interactive` or `batch`. Of several values, the least urgent wins |
 | `LLM_ROUTER_DEFAULT_PRIORITY` | `interactive` | |
 | `LLM_ROUTER_MAX_BODY_BYTES` | 67108864 | number |
 | `LLM_ROUTER_KEEPALIVE` | 15 | seconds. Silence before a waiting stream gets SSE comments |

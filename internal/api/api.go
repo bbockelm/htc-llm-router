@@ -122,13 +122,26 @@ func writeError(w http.ResponseWriter, anthropic bool, status int, kind, msg str
 	_, _ = w.Write(append(errorBody(anthropic, kind, msg), '\n'))
 }
 
-// user identifies the requester from the front end's headers.
+// user identifies the requester from the front end's headers. A header given
+// twice with different names is refused: a proxy that passes on the client's
+// headers may have added its own.
 func (s *Server) user(r *http.Request) (string, error) {
 	for _, h := range s.Config.API.UserHeaders {
-		if u := strings.TrimSpace(r.Header.Get(h)); u != "" {
-			if len(u) > 256 || strings.ContainsFunc(u, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		u := ""
+		for _, v := range r.Header.Values(h) {
+			v = strings.TrimSpace(v)
+			if v == "" || v == u {
+				continue
+			}
+			if u != "" {
+				return "", fmt.Errorf("more than one user in %s", h)
+			}
+			if len(v) > 256 || strings.ContainsFunc(v, func(c rune) bool { return !unicode.IsPrint(c) }) {
 				return "", fmt.Errorf("bad user name in %s", h)
 			}
+			u = v
+		}
+		if u != "" {
 			return u, nil
 		}
 	}
@@ -136,6 +149,31 @@ func (s *Server) user(r *http.Request) (string, error) {
 		return u, nil
 	}
 	return "", fmt.Errorf("no user: the front end must set %s", strings.Join(s.Config.API.UserHeaders, " or "))
+}
+
+// class reads the priority header. Of several values the least urgent wins,
+// so a client cannot raise what its proxy set.
+func (s *Server) class(r *http.Request) (sched.Class, error) {
+	var vals []string
+	for _, v := range r.Header.Values(s.Config.API.PriorityHeader) {
+		for p := range strings.SplitSeq(v, ",") {
+			if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+				vals = append(vals, p)
+			}
+		}
+	}
+	if len(vals) == 0 {
+		vals = []string{s.Config.API.DefaultPriority}
+	}
+	least := sched.Interactive
+	for _, v := range vals {
+		c, err := sched.ParseClass(v)
+		if err != nil {
+			return 0, err
+		}
+		least = max(least, c)
+	}
+	return least, nil
 }
 
 func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
@@ -155,11 +193,7 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
 		refuse(http.StatusBadRequest, "invalid_request_error", "%v", err)
 		return
 	}
-	prio := class
-	if v := strings.ToLower(strings.TrimSpace(r.Header.Get(s.Config.API.PriorityHeader))); v != "" {
-		prio = v
-	}
-	cl, err := sched.ParseClass(prio)
+	cl, err := s.class(r)
 	if err != nil {
 		refuse(http.StatusBadRequest, "invalid_request_error", "%s: %v", s.Config.API.PriorityHeader, err)
 		return

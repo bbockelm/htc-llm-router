@@ -15,8 +15,11 @@ model_list:
       extra_headers: {X-HTC-Priority: batch}
 
 litellm_settings:
-  # Sends x-litellm-user-id, which the router reads.
+  # Sends x-litellm-user_api_key_end_user_id (the end user, from the client's
+  # x-litellm-customer-id header) and x-litellm-user_api_key_user_id (the key's
+  # owner). LiteLLM adds them only for the models listed below, which also
+  # receive the client's own x-* headers. The router takes the least urgent of
+  # several priorities and refuses a request naming two users.
   add_user_information_to_llm_headers: true
-
-# Leave general_settings.forward_client_headers_to_llm_api off. It passes on
-# clients' own x-* headers, the user and priority ones included.
+  model_group_settings:
+    forward_client_headers_to_llm_api: [qwen3-30b, qwen3-30b-batch]
