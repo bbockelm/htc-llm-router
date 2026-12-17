@@ -19,6 +19,8 @@ func TestDescription(t *testing.T) {
 		"universe = container\n",
 		"transfer_input_files = bootstrap.json, osdf:///x/m.gguf\n",
 		"request_gpus = 1\n", "+is_resumable = true\n", "priority = 10\n",
+		"docker_override_entrypoint = true\n",
+		"leave_in_queue = JobStatus == 4 && ExitCode =!= 0 && time() - EnteredCurrentStatus < 86400\n",
 		// Site requirements stay together, and a bad host name is dropped.
 		`requirements = (OpSys == "LINUX" || True) && (TARGET.Machine =!= "bad.example.org")` + "\n",
 	} {
@@ -28,6 +30,10 @@ func TestDescription(t *testing.T) {
 	}
 	if _, err := htcondor.ParseSubmitFile(strings.NewReader(d)); err != nil {
 		t.Errorf("does not parse: %v", err)
+	}
+	s.Submit["docker_override_entrypoint"] = "false"
+	if d, _ = Description(s); strings.Count(d, "docker_override_entrypoint") != 1 {
+		t.Errorf("the deployment's own setting is not the only one:\n%s", d)
 	}
 	s.Model = "a\nqueue 100"
 	if _, err := Description(s); err == nil {

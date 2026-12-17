@@ -132,7 +132,7 @@ func (h *HTCondor) List(ctx context.Context) ([]Job, error) {
 	ads, _, err := schedd.QueryWithOptions(ctx, attrInstance+" == "+classad.Quote(h.instance), &htcondor.QueryOptions{
 		Limit: -1,
 		Projection: []string{"ClusterId", "ProcId", "JobStatus", attrWorker, "RemoteHost", "LastRemoteHost",
-			"JobCurrentStartDate", "HoldReason", "HoldReasonCode"},
+			"JobCurrentStartDate", "HoldReason", "HoldReasonCode", "ExitCode"},
 	})
 	if err != nil {
 		return nil, h.forget(fmt.Errorf("query: %w", err))
@@ -166,6 +166,9 @@ func (h *HTCondor) List(ctx context.Context) ([]Job, error) {
 			j.StartedAt = time.Unix(t, 0)
 		}
 		j.Reason, _ = ad.EvaluateAttrString("HoldReason")
+		if code, ok := ad.EvaluateAttrInt("ExitCode"); ok {
+			j.ExitCode = int(code)
+		}
 		jobs = append(jobs, j)
 	}
 	return jobs, nil
