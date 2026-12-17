@@ -19,17 +19,18 @@ import (
 func Dial(ctx context.Context, b *Bootstrap, h Hello) (net.Conn, error) {
 	type path struct {
 		name string
+		sni  string
 		dial func(context.Context) (net.Conn, error)
 	}
 	var paths []path
 	for _, a := range b.Endpoints.Direct {
-		paths = append(paths, path{a, func(ctx context.Context) (net.Conn, error) {
+		paths = append(paths, path{a, sniFor(a), func(ctx context.Context) (net.Conn, error) {
 			d := net.Dialer{Timeout: helloTimeout, KeepAlive: 15 * time.Second}
 			return d.DialContext(ctx, "tcp", a)
 		}})
 	}
 	if len(b.Endpoints.CCB) > 0 {
-		paths = append(paths, path{"ccb", func(ctx context.Context) (net.Conn, error) {
+		paths = append(paths, path{"ccb", serverName, func(ctx context.Context) (net.Conn, error) {
 			return dialCCB(ctx, b.Endpoints.CCB, b.Endpoints.CCBToken)
 		}})
 	}
@@ -41,7 +42,7 @@ func Dial(ctx context.Context, b *Bootstrap, h Hello) (net.Conn, error) {
 		raw, err := p.dial(ctx)
 		if err == nil {
 			var c net.Conn
-			if c, err = attach(ctx, raw, b.RouterPin, h); err == nil {
+			if c, err = attach(ctx, raw, p.sni, b.RouterPin, h); err == nil {
 				return c, nil
 			}
 			_ = raw.Close()
@@ -51,10 +52,20 @@ func Dial(ctx context.Context, b *Bootstrap, h Hello) (net.Conn, error) {
 	return nil, errors.Join(errs...)
 }
 
-func attach(ctx context.Context, raw net.Conn, pin string, h Hello) (net.Conn, error) {
+// sniFor is the TLS server name for a direct address: its host name, so that a
+// proxy in front of the router can route on it, or the fixed name for an IP.
+func sniFor(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil || host == "" || net.ParseIP(host) != nil {
+		return serverName
+	}
+	return host
+}
+
+func attach(ctx context.Context, raw net.Conn, sni, pin string, h Hello) (net.Conn, error) {
 	_ = raw.SetDeadline(time.Now().Add(helloTimeout))
 	c := tls.Client(raw, &tls.Config{
-		ServerName: serverName, MinVersion: tls.VersionTLS13, NextProtos: []string{alpn},
+		ServerName: sni, MinVersion: tls.VersionTLS13, NextProtos: []string{alpn},
 		// The pin below replaces the certificate chain.
 		InsecureSkipVerify: true, //nolint:gosec // VerifyConnection checks the key
 		VerifyConnection: func(cs tls.ConnectionState) error {
