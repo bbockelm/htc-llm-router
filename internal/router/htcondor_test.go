@@ -26,39 +26,11 @@ func TestHTCondor(t *testing.T) {
 	if testing.Short() {
 		t.Skip("starts an HTCondor pool")
 	}
-	h := htcondor.SetupCondorHarnessWithConfig(t, `
-NUM_CPUS = 2
-MEMORY = 4096
-SLOT_TYPE_1 = 100%
-SLOT_TYPE_1_PARTITIONABLE = True
-NUM_SLOTS_TYPE_1 = 1
-LLMReliable = True
-STARTD_ATTRS = $(STARTD_ATTRS) LLMReliable
-`)
-	t.Setenv("CONDOR_CONFIG", h.GetConfigFile())
-	if err := h.WaitForSchedd(60 * time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.WaitForStartd(60 * time.Second); err != nil {
-		t.Fatal(err)
-	}
-	collector := strings.Trim(h.GetCollectorAddr(), "<>")
-	collector, _, _ = strings.Cut(collector, "?")
-
+	p := newPool(t)
+	h, collector, tokenFile := p.h, p.collector, p.tokenFile
 	dir := t.TempDir()
 	weights := filepath.Join(dir, "weights.gguf")
 	if err := os.WriteFile(weights, []byte("not really"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// This pool authenticates everyone, so workers need a token for the broker.
-	now := time.Now().Unix()
-	token, err := security.GenerateJWT(h.GetPasswordDir(), "POOL", "llm-worker@"+htcondor.HarnessTrustDomain,
-		htcondor.HarnessTrustDomain, now-60, now+3600, []string{"READ"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tokenFile := filepath.Join(dir, "worker.token")
-	if err := os.WriteFile(tokenFile, []byte(token), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	platform := runtime.GOOS + "/" + runtime.GOARCH
@@ -150,6 +122,51 @@ LLM_DEPLOYMENT_test_fake_ENGINE_COMMAND = /bin/sh -c 'grep -q really {{.ModelPat
 		t.Fatal(err)
 	}
 	t.Run("unreachable", func(t *testing.T) { testUnreachable(t, text) })
+}
+
+// testPool is a personal HTCondor pool with one partitionable, reliable slot.
+type testPool struct {
+	h *htcondor.CondorTestHarness
+	// collector is the collector's host:port, which is also the broker's.
+	collector string
+	// tokenFile holds an IDTOKEN with READ authorization for the broker.
+	tokenFile string
+}
+
+func newPool(t *testing.T) testPool {
+	t.Helper()
+	h := htcondor.SetupCondorHarnessWithConfig(t, `
+NUM_CPUS = 2
+MEMORY = 4096
+SLOT_TYPE_1 = 100%
+SLOT_TYPE_1_PARTITIONABLE = True
+NUM_SLOTS_TYPE_1 = 1
+LLMReliable = True
+STARTD_ATTRS = $(STARTD_ATTRS) LLMReliable
+`)
+	t.Setenv("CONDOR_CONFIG", h.GetConfigFile())
+	if err := h.WaitForSchedd(60 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.WaitForStartd(60 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	collector := strings.Trim(h.GetCollectorAddr(), "<>")
+	collector, _, _ = strings.Cut(collector, "?")
+
+	dir := t.TempDir()
+	// This pool authenticates everyone, so workers need a token for the broker.
+	now := time.Now().Unix()
+	token, err := security.GenerateJWT(h.GetPasswordDir(), "POOL", "llm-worker@"+htcondor.HarnessTrustDomain,
+		htcondor.HarnessTrustDomain, now-60, now+3600, []string{"READ"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(dir, "worker.token")
+	if err := os.WriteFile(tokenFile, []byte(token), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return testPool{h: h, collector: collector, tokenFile: tokenFile}
 }
 
 // testUnreachable starts workers that the broker refuses. The reason has to

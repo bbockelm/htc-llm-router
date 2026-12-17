@@ -338,6 +338,11 @@ Caching or PelicanFS would change only this section.
   it when `HTC_LLM_TEST_GGUF` names a model file. llama-server returns the
   prefilled text again in a buffered answer; only streams are continued, so this
   does not matter.
+- llama.cpp in an HTCondor job (`TestHTCondorLlamaCpp`, stories260K, 1.2 MB): a
+  request starts the job, file transfer brings the model, the worker dials the
+  router by host name, and buffered and streamed answers come back. The
+  benchmark halves its prompt when the engine rejects it, since a small
+  vocabulary makes each word several tokens.
 - `condor_master` runs the router as a DaemonCore daemon (`TestUnderMaster`): it
   reports ready, its `LLMRouter` ad reaches the collector, `condor_reconfig`
   leaves it running, and `condor_off` stops it and withdraws the ad. The master

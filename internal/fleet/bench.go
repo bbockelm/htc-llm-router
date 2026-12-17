@@ -51,7 +51,13 @@ func benchmark(ctx context.Context, rt http.RoundTripper, m *config.Model, slots
 	if !full {
 		words = min(words, 500)
 	}
+	// A word is a token or more, depending on the vocabulary: shorten the
+	// prompt until the engine takes it.
 	r, err := b.once(ctx, words, 1)
+	for errors.Is(err, errRejected) && words > 16 {
+		words /= 2
+		r, err = b.once(ctx, words, 1)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -81,7 +87,11 @@ func benchmark(ctx context.Context, rt http.RoundTripper, m *config.Model, slots
 	return res, nil
 }
 
-var errNoBenchmark = errors.New("no API of this model can be benchmarked")
+var (
+	errNoBenchmark = errors.New("no API of this model can be benchmarked")
+	// errRejected is a 400 from the engine, such as for a prompt too long.
+	errRejected = errors.New("engine rejected the request")
+)
 
 type bench struct {
 	rt   http.RoundTripper
@@ -173,7 +183,11 @@ func (b bench) once(ctx context.Context, words, maxTokens int) (reading, error) 
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return r, fmt.Errorf("engine said %s: %s", resp.Status, msg)
+		err := fmt.Errorf("engine said %s: %s", resp.Status, msg)
+		if resp.StatusCode == http.StatusBadRequest {
+			err = fmt.Errorf("%w: %w", errRejected, err)
+		}
+		return r, err
 	}
 	type usage struct {
 		Prompt int `json:"prompt_tokens"`
