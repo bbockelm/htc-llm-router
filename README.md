@@ -91,13 +91,18 @@ STARTD_ATTRS = $(STARTD_ATTRS) LLMReliable
 ## Tests
 
 ```sh
-go test ./...
+make test
 ```
 
-`TestLlamaCpp` also runs llama.cpp when `llama-server` is on `PATH` and
-`HTC_LLM_TEST_GGUF` names a GGUF model file. A small model is enough, such as
-[Qwen2.5-0.5B-Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF).
-`TestHTCondor` starts an HTCondor pool and needs `condor_master` on `PATH`; `-short` skips it.
+`make test` downloads stories260K, a 1.2 MB llama model, into `testdata/`.
+
+- `TestHTCondor` and `TestHTCondorLlamaCpp` start an HTCondor pool and need
+  `condor_master` on `PATH`; `make test-short` skips them.
+- `TestHTCondorLlamaCpp` also needs `llama-server` on `PATH`. A request starts a
+  job, the job fetches the model by file transfer, and llama.cpp answers.
+- `TestLlamaCpp` checks that a stream survives a lost worker with real text. It
+  runs when `HTC_LLM_TEST_GGUF` names an instruct model, such as
+  [Qwen2.5-0.5B-Instruct Q4_K_M](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF).
 
 ## More
 
