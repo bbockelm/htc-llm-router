@@ -1,0 +1,161 @@
+# Configuration
+
+The router reads the HTCondor configuration with the subsystem `LLM_ROUTER`:
+`CONDOR_CONFIG` or `/etc/condor/condor_config` and its `config.d`, or the root
+file named by `-config`. Everything HTCondor configuration allows works: macros,
+`include`, `if`, `@=` values, `LLM_ROUTER.<knob>` and `_CONDOR_<knob>`. With
+`-local-name NAME`, `NAME.<knob>` and `LLM_ROUTER.NAME.<knob>` come first.
+
+`htc-llm-router -check` validates the configuration and names knobs that start
+with `LLM_ROUTER_`, `LLM_MODEL_` or `LLM_DEPLOYMENT_` but are not read, which is
+usually a misspelling.
+
+Types:
+
+| | |
+|---|---|
+| seconds | A number, an expression such as `15 * $(MINUTE)`, or a duration such as `90s` |
+| number | A number or an expression |
+| list | Words separated by commas or spaces |
+| words | Split like the submit command `arguments`: whitespace separates, single quotes group, `''` inside quotes is one quote |
+| weights | `name = number` pairs separated by commas; names may contain spaces |
+| path | Absolute. `$(CONFIG_ROOT)` is the directory of the root configuration file |
+
+## Router
+
+| Knob | Default | |
+|---|---|---|
+| `LLM_ROUTER_INSTANCE` | `default` | Tags this router's jobs, so that two routers can share an access point |
+| `LLM_ROUTER_STATE_DIR` | `$(LOCAL_DIR)/lib/htc-llm-router` | path. SQLite database and the key workers check |
+| `LLM_ROUTER_POOL` | `htcondor` | `local` runs workers as processes on this machine, for development |
+| `LLM_ROUTER_API_LISTEN` | `127.0.0.1:8080` | Client API |
+| `LLM_ROUTER_API_URL` | `http://<host>:<port>/v1` from `API_LISTEN`, with `FULL_HOSTNAME` for a wildcard address | Where clients reach the API, for the collector ad |
+| `LLM_ROUTER_METRICS_LISTEN` | `127.0.0.1:9090` | `/metrics` and `/status` |
+| `LLM_ROUTER_API_TLS_CERT`, `_API_TLS_KEY` | | path. Serve the client API over TLS |
+| `LLM_ROUTER_API_KEY_FILE` | | path. Bearer keys the front end presents, one per line. Without it anyone who can connect can use any user name |
+| `LLM_ROUTER_USER_HEADERS` | `X-HTC-User` | list. Headers naming the user, tried in order |
+| `LLM_ROUTER_DEFAULT_USER` | | User for requests without one |
+| `LLM_ROUTER_PRIORITY_HEADER` | `X-HTC-Priority` | Header with `interactive` or `batch` |
+| `LLM_ROUTER_DEFAULT_PRIORITY` | `interactive` | |
+| `LLM_ROUTER_MAX_BODY_BYTES` | 67108864 | number |
+| `LLM_ROUTER_KEEPALIVE` | 15 | seconds. Silence before a waiting stream gets SSE comments |
+| `LLM_ROUTER_MAX_ATTEMPTS` | 4 | Workers one request may be tried on |
+| `LLM_ROUTER_USER_METRICS` | true | Publish series with a `user` label |
+
+## Under condor_master
+
+```
+DAEMON_LIST = $(DAEMON_LIST) LLM_ROUTER
+DC_DAEMON_LIST = + LLM_ROUTER
+LLM_ROUTER = /usr/sbin/htc-llm-router
+```
+
+The knobs HTCondor reads for every daemon apply, among them `LLM_ROUTER_LOG`
+(default `$(LOG)/LlmRouterLog`), `LLM_ROUTER_DEBUG`, `LLM_ROUTER_ARGS`,
+`LLM_ROUTER_NAME` (default `llm_router@$(FULL_HOSTNAME)`) and
+`LLM_ROUTER_UPDATE_INTERVAL`. `condor_off -daemon LLM_ROUTER` stops the router.
+Configuration changes need a restart: `condor_restart -daemon LLM_ROUTER`.
+
+Whether run by `condor_master` or by hand, the router sends an ad with `MyType =
+"LLMRouter"` to `COLLECTOR_HOST` every `LLM_ROUTER_UPDATE_INTERVAL` (default
+`UPDATE_INTERVAL`, else 300 s), and withdraws it when it stops. Sending it needs
+`DAEMON` authorization at the collector.
+
+| Attribute | |
+|---|---|
+| `LLMRouterURL` | `LLM_ROUTER_API_URL` |
+| `LLMRouterInstance` | `LLM_ROUTER_INSTANCE` |
+| `LLMModels` | Model names |
+| `LLMModelAds` | One ad per model: `Name`, `Aliases`, `APIs`, `ContextLength`, `State` (`ready`, `starting` or `cold`), `Workers`, `PendingWorkers`, `Slots`, `RunningRequests`, `QueuedRequests` |
+| `LLMWorkers`, `LLMRunningRequests`, `LLMQueuedRequests` | Sums over the models |
+
+```
+condor_status -any -constraint 'MyType == "LLMRouter"' -af Name LLMRouterURL LLMModels
+```
+
+## Workers
+
+| Knob | Default | |
+|---|---|---|
+| `LLM_ROUTER_WORKER_LISTEN` | | Port workers connect to |
+| `LLM_ROUTER_WORKER_ADVERTISE` | | list. `host:port` workers dial to reach it |
+| `CCB_ADDRESS` | | list. Connection brokers to register with when workers cannot reach the router, as for any daemon. Port 9618 if none is given |
+| `LLM_ROUTER_WORKER_CCB_TOKEN_FILE` | | path. IDTOKEN with READ authorization, given to workers for the broker |
+| `LLM_ROUTER_WORKER_BINARIES` | | words. `platform=path` for each GOOS/GOARCH, e.g. `linux/arm64=/usr/libexec/htc-llm-router/htc-llm-worker-linux-arm64` |
+| `LLM_ROUTER_WORKER_ORPHAN_TIMEOUT` | 600 | seconds. How long a worker lives without the router |
+| `LLM_ROUTER_WORKER_GRACE` | 50 | seconds. How long an evicted worker lets requests finish |
+| `LLM_ROUTER_RELIABLE_ATTR` | `LLMReliable` | Machine attribute that marks a machine that stays |
+| `LLM_ROUTER_SCHEDD_NAME` | | Schedd to submit to. Empty means the local one |
+| `LLM_ROUTER_SCHEDD_ADDRESS` | | Sinful string of the schedd, skipping the collector |
+| `COLLECTOR_HOST` | | Where a named schedd is looked up |
+
+## Fairshare and queues
+
+| Knob | Default | |
+|---|---|---|
+| `LLM_ROUTER_FAIRSHARE_HALF_LIFE` | 3600 | seconds |
+| `LLM_ROUTER_USER_WEIGHTS` | | weights. A user with weight 2 gets twice the share |
+| `LLM_ROUTER_DEFAULT_USER_WEIGHT` | 1 | number |
+| `LLM_ROUTER_INTERACTIVE_MAX_WAIT`, `_BATCH_MAX_WAIT` | 30, 1800 | seconds. Predicted wait above which a model that cannot grow refuses a user's request |
+| `LLM_ROUTER_INTERACTIVE_MAX_QUEUED_PER_USER`, `_BATCH_...` | 64, 1000 | Waiting requests per user and model |
+| `LLM_ROUTER_INTERACTIVE_TIMEOUT`, `_BATCH_TIMEOUT` | 600, 7200 | seconds. Longest wait before a request is refused |
+| `LLM_ROUTER_INTERACTIVE_RESERVE` | 1 | Slots of each worker batch may not use |
+| `LLM_ROUTER_MAX_PREEMPTIONS` | 3 | Times one batch request may be pushed off a worker |
+
+## Scaling
+
+| Knob | Default | |
+|---|---|---|
+| `LLM_ROUTER_SCALING_INTERVAL` | 10 | seconds |
+| `LLM_ROUTER_TARGET_UTILIZATION` | 0.7 | number. Load interactive capacity is sized for |
+| `LLM_ROUTER_INTERACTIVE_DRAIN`, `_BATCH_DRAIN` | 30, 900 | seconds. How soon a backlog should be gone |
+| `LLM_ROUTER_IDLE_TIMEOUT` | 900 | seconds. How long surplus workers are kept |
+| `LLM_ROUTER_STARVED_AFTER` | 600 | seconds. Idle time before the next deployment is tried |
+| `LLM_ROUTER_STARTUP_TIMEOUT` | 3600 | seconds. Job start to engine ready, download included |
+| `LLM_ROUTER_MAX_IDLE_JOBS` | 2 | Idle jobs per deployment |
+| `LLM_ROUTER_PROFILE_MAX_AGE` | 30 days | seconds. Age at which a profile is benchmarked again |
+| `LLM_ROUTER_HARDWARE_WEIGHTS` | | weights. What an hour of each GPU is worth, e.g. `NVIDIA GB10 = 1, Apple M4 Pro 64GB = 0.3` |
+
+## Models
+
+`LLM_ROUTER_MODELS` lists model tags: letters and digits. For each tag:
+
+| Knob | Default | |
+|---|---|---|
+| `LLM_MODEL_<tag>_NAME` | the tag | The name clients ask for |
+| `LLM_MODEL_<tag>_ALIASES` | | list |
+| `LLM_MODEL_<tag>_DESCRIPTION` | | |
+| `LLM_MODEL_<tag>_APIS` | `chat completions` | list of `chat`, `completions`, `responses`, `messages`, `embeddings` |
+| `LLM_MODEL_<tag>_CONTEXT_LENGTH` | 8192 | Tokens per request |
+| `LLM_MODEL_<tag>_MIN_WORKERS`, `_MAX_WORKERS` | 0, 1 | |
+| `LLM_MODEL_<tag>_REFERENCE_HARDWARE` | the first benchmarked | Hardware whose speed prices the model |
+| `LLM_MODEL_<tag>_DEPLOYMENTS` | | list of deployment tags |
+
+## Deployments
+
+A deployment is one way to run a model. Each knob is read as
+`LLM_DEPLOYMENT_<model>_<deployment>_<knob>` and, if that is not set, as
+`LLM_DEPLOYMENT_<deployment>_<knob>`, which every model listing that deployment
+shares.
+
+| Knob | Default | |
+|---|---|---|
+| `PLATFORM` | `linux/arm64` | GOOS/GOARCH of the machines; picks the worker binary |
+| `MAX_WORKERS` | the model's | |
+| `SLOTS` | 4 | Requests the engine runs at once |
+| `MODEL_URL` | | Fetched by HTCondor file transfer for every job, e.g. `osdf:///...` |
+| `MODEL_PATH` | last part of `MODEL_URL` | Where the weights are in the job's directory |
+| `HARDWARE` | detected | Overrides the hardware name the worker reports |
+| `REQUIREMENTS` | | Job requirements, one line |
+| `SUBMIT` | | Submit commands, one per line, usually as `@=end ... @end`. The router writes `executable`, `arguments`, `requirements`, `queue` and the file-transfer commands itself |
+| `ENGINE_COMMAND` | | words. Each word is a template: `{{.Model}}`, `{{.ModelPath}}`, `{{.Port}}`, `{{.Slots}}`, `{{.ContextLength}}`, `{{.TotalContext}}` (context length × slots) |
+| `ENGINE_ENV` | | words. `NAME=value` |
+| `ENGINE_HEALTH` | `/health` | Path that answers 200 when the engine is ready |
+| `ENGINE_CONTINUATION` | | `vllm` or `llama.cpp`: how a broken stream is continued. Empty: never |
+| `ENGINE_CACHE_SALT` | false | Keep users from sharing KV-cache entries; vLLM only |
+| `ENGINE_KV_CACHE_TOKENS` | context length × slots | Size of the prefix cache the router imitates |
+| `EXPECT_PREFILL_TPS`, `EXPECT_DECODE_TPS` | 500, 50 | Speeds assumed until the first benchmark |
+| `EXPECT_STARTUP` | 600 | seconds. Startup assumed until the first worker is ready |
+
+[examples/htc-llm-router.conf](../examples/htc-llm-router.conf) has two
+deployments of one model, one of them shared.

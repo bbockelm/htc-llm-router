@@ -1,0 +1,22 @@
+# LiteLLM in front of the router. The same model is offered twice, once per
+# priority; keys and teams in LiteLLM decide who may use which.
+model_list:
+  - model_name: qwen3-30b
+    litellm_params:
+      model: openai/qwen3-30b
+      api_base: http://llm-router.example.org:8080/v1
+      api_key: os.environ/HTC_LLM_ROUTER_KEY
+      extra_headers: {X-HTC-Priority: interactive}
+  - model_name: qwen3-30b-batch
+    litellm_params:
+      model: openai/qwen3-30b
+      api_base: http://llm-router.example.org:8080/v1
+      api_key: os.environ/HTC_LLM_ROUTER_KEY
+      extra_headers: {X-HTC-Priority: batch}
+
+litellm_settings:
+  # Sends x-litellm-user-id, which the router reads.
+  add_user_information_to_llm_headers: true
+
+# Leave general_settings.forward_client_headers_to_llm_api off. It passes on
+# clients' own x-* headers, the user and priority ones included.

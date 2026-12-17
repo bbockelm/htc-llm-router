@@ -1,0 +1,11 @@
+version: "2"
+linters:
+  enable: [gosec, misspell, unconvert, unparam, errorlint, bodyclose, nilerr]
+  exclusions:
+    presets: [std-error-handling]
+    rules:
+      # Tests read bodies through helpers that close them.
+      - path: _test\.go
+        linters: [bodyclose]
+formatters:
+  enable: [gofmt]

@@ -1,0 +1,790 @@
+// Package fleet owns the worker jobs: it submits them, accepts their
+// connections, benchmarks them, puts them into service and removes them.
+package fleet
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"math"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bbockelm/htc-llm-router/internal/config"
+	"github.com/bbockelm/htc-llm-router/internal/metrics"
+	"github.com/bbockelm/htc-llm-router/internal/perf"
+	"github.com/bbockelm/htc-llm-router/internal/pool"
+	"github.com/bbockelm/htc-llm-router/internal/sched"
+	"github.com/bbockelm/htc-llm-router/internal/store"
+	"github.com/bbockelm/htc-llm-router/internal/tunnel"
+)
+
+const (
+	// drainLimit is how long a worker being removed may take to finish.
+	drainLimit = 10 * time.Minute
+	// A machine where this many workers failed within strikeWindow is avoided.
+	strikes      = 2
+	strikeWindow = 2 * time.Hour
+	minBackoff   = 30 * time.Second
+	maxBackoff   = 30 * time.Minute
+)
+
+// Fleet is safe for concurrent use.
+type Fleet struct {
+	cfg   *config.Config
+	pool  pool.Pool
+	store *store.Store
+	book  *perf.Book
+	met   *metrics.Metrics
+	log   *slog.Logger
+	sched *sched.Scheduler
+	pin   string
+	// endpoints is where workers find the router now; it changes when a broker
+	// assigns a new contact.
+	endpoints func() tunnel.Endpoints
+
+	kick        chan struct{}
+	quarantined chan string
+
+	mu      sync.Mutex
+	workers map[string]*member
+	deps    map[string]*depState // "model/deployment"
+	surplus map[string]time.Time // model: since when there has been too much
+	strikes map[string][]time.Time
+}
+
+// member is one worker, from submission until its job is gone.
+type member struct {
+	store.Worker
+	job     pool.Job
+	seen    bool // the job has been in the queue
+	idle    time.Time
+	conn    *tunnel.Conn
+	done    chan struct{} // closed when conn has been dealt with
+	status  tunnel.State
+	ready   bool // in service
+	readyAt time.Time
+	drainBy time.Time
+	// connected is whether it has ever reached the router.
+	connected bool
+	// measured is the start of the run whose startup time has been recorded.
+	measured time.Time
+	removing bool
+}
+
+type depState struct {
+	failures int
+	until    time.Time // no submissions before this
+}
+
+// New loads the workers a previous run left behind. Call SetScheduler before
+// anything else.
+func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, book *perf.Book, met *metrics.Metrics, log *slog.Logger, endpoints func() tunnel.Endpoints) (*Fleet, error) {
+	f := &Fleet{
+		cfg: cfg, pool: p, store: st, book: book, met: met, log: log, endpoints: endpoints,
+		kick: make(chan struct{}, 1), quarantined: make(chan string, 64),
+		workers: map[string]*member{}, deps: map[string]*depState{},
+		surplus: map[string]time.Time{}, strikes: map[string][]time.Time{},
+	}
+	ws, err := st.Workers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	for _, w := range ws {
+		f.workers[w.ID] = &member{Worker: w, idle: now, connected: true, job: pool.Job{ID: w.JobID, WorkerID: w.ID, State: pool.Idle}}
+	}
+	return f, nil
+}
+
+// SetScheduler breaks the cycle between the two.
+func (f *Fleet) SetScheduler(s *sched.Scheduler, pin string) { f.sched, f.pin = s, pin }
+
+// Quarantine is called by the scheduler, which holds its lock.
+func (f *Fleet) Quarantine(worker string) {
+	select {
+	case f.quarantined <- worker:
+	default:
+	}
+}
+
+// Kick runs the scaler now instead of at its next interval.
+func (f *Fleet) Kick() {
+	select {
+	case f.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Outlook tells the scheduler what capacity may still come.
+func (f *Fleet) Outlook(model string) sched.Outlook {
+	m := f.cfg.Model(model)
+	if m == nil {
+		return sched.Outlook{}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var o sched.Outlook
+	total, all := 0, 0
+	for _, s := range f.supply(m, time.Now()) {
+		total += s.ready + s.pending - s.stuck
+		all += s.ready + s.pending
+		o.Pending += s.pending
+		o.Growable = o.Growable || (!s.blocked && s.ready+s.pending < s.max)
+	}
+	o.Growable = o.Growable && total < m.MaxWorkers
+	if all == 0 {
+		f.Kick() // nothing has been submitted; do not wait for the next interval
+	}
+	return o
+}
+
+// supply describes a model's deployments. The caller holds the lock.
+func (f *Fleet) supply(m *config.Model, now time.Time) []supply {
+	out := make([]supply, 0, len(m.Deployments))
+	for _, d := range m.Deployments {
+		s := supply{name: d.Name, max: d.MaxWorkers, speed: f.book.DeploymentSpeed(m.Name, d.Name)}
+		for _, w := range f.workers {
+			if w.Model != m.Name || w.Deployment != d.Name || w.removing {
+				continue
+			}
+			if w.ready {
+				s.ready++
+				continue
+			}
+			s.pending++
+			if w.conn == nil && w.job.State == pool.Idle {
+				s.idle++
+				if now.Sub(w.idle) > f.cfg.Scaling.StarvedAfter.D() {
+					s.stuck++
+				}
+			}
+		}
+		ds := f.deps[m.Name+"/"+d.Name]
+		s.blocked = s.stuck > 0 || (ds != nil && now.Before(ds.until))
+		out = append(out, s)
+	}
+	return out
+}
+
+// Authorize checks a connecting worker's secret.
+func (f *Fleet) Authorize(h tunnel.Hello) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	w := f.workers[h.WorkerID]
+	if w == nil || subtle.ConstantTimeCompare(w.SecretHash, tunnel.HashSecret(h.Secret)) != 1 {
+		return errors.New("unknown worker")
+	}
+	if w.removing {
+		return errors.New("no longer needed")
+	}
+	return nil
+}
+
+// Handle runs a worker's connection.
+func (f *Fleet) Handle(ctx context.Context, c *tunnel.Conn) {
+	id := c.Hello.WorkerID
+	done := make(chan struct{})
+	defer close(done)
+
+	// A worker that reconnects replaces its old connection, which may not have
+	// noticed yet that it is dead. Once that has been cleaned up, this one is
+	// the only one.
+	f.mu.Lock()
+	for {
+		w := f.workers[id]
+		if w == nil || w.removing {
+			f.mu.Unlock()
+			return
+		}
+		if w.conn == nil {
+			w.conn, w.done, w.status, w.connected = c, done, tunnel.Starting, true
+			break
+		}
+		old, oldDone := w.conn, w.done
+		f.mu.Unlock()
+		_ = old.Close()
+		<-oldDone
+		f.mu.Lock()
+	}
+	w := f.workers[id]
+	job := w.JobID
+	f.mu.Unlock()
+	log := f.log.With("worker", id, "job", job, "machine", c.Hello.Machine, "model", w.Model, "deployment", w.Deployment)
+	log.Info("worker connected", "via", c.Via, "hardware", c.Hello.Hardware)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var starting sync.WaitGroup
+	err := f.watch(ctx, c, func(s tunnel.Status) {
+		f.mu.Lock()
+		old := w.status
+		w.status = s.State
+		f.mu.Unlock()
+		if old == s.State {
+			return
+		}
+		log.Info("worker state", "state", s.State)
+		switch s.State {
+		case tunnel.Ready:
+			starting.Go(func() { f.commission(ctx, log, w, c) })
+		case tunnel.Draining:
+			f.sched.Drain(id)
+		case tunnel.Failed:
+			log.Error("worker failed", "detail", s.Detail)
+			f.failed(w, c.Hello.Machine, "startup")
+		}
+	})
+	cancel()
+	_ = c.Close()
+	starting.Wait()
+	f.sched.RemoveWorker(id)
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if w.ready {
+		f.met.WorkerLifetime.WithLabelValues(w.Model, c.Hello.Hardware).Observe(time.Since(w.readyAt).Seconds())
+		if !w.removing && w.status != tunnel.Draining {
+			f.met.WorkersLost.WithLabelValues(w.Model, c.Hello.Hardware).Inc()
+		}
+	}
+	// HTCondor puts an evicted job back in the queue, so until the queue says
+	// otherwise this worker is expected back.
+	w.conn, w.done, w.ready, w.idle = nil, nil, false, time.Now()
+	w.job.State, w.job.StartedAt = pool.Idle, time.Time{}
+	log.Info("worker disconnected", "err", err)
+	f.Kick()
+}
+
+// watch reads the worker's status until the connection breaks or goes silent.
+func (f *Fleet) watch(ctx context.Context, c *tunnel.Conn, on func(tunnel.Status)) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	silence := time.AfterFunc(4*tunnel.WatchInterval, func() { cancel(errors.New("worker went silent")) })
+	defer silence.Stop()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://worker"+tunnel.WatchPath, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.RoundTrip(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var s tunnel.Status
+		if err := dec.Decode(&s); err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return cause
+			}
+			return err
+		}
+		silence.Reset(4 * tunnel.WatchInterval)
+		on(s)
+	}
+}
+
+// commission benchmarks a ready worker and puts it into service.
+func (f *Fleet) commission(ctx context.Context, log *slog.Logger, w *member, c *tunnel.Conn) {
+	m := f.cfg.Model(w.Model)
+	if m == nil || m.Deployment(w.Deployment) == nil {
+		return // reconcile will remove it
+	}
+	d := m.Deployment(w.Deployment)
+	k := perf.Key{Hardware: c.Hello.Hardware, Model: w.Model, Deployment: w.Deployment}
+	old, known := f.book.Measured(k)
+	full := !known || old.Slots != d.Slots || time.Since(old.BenchmarkedAt) > f.cfg.Scaling.ProfileMaxAge.D()
+	ratio := 1.0
+	res, err := benchmark(ctx, c, m, d.Slots, full)
+	switch {
+	case errors.Is(err, errNoBenchmark):
+	case err != nil:
+		if ctx.Err() == nil {
+			log.Error("benchmark failed", "err", err)
+			f.failed(w, c.Hello.Machine, "benchmark")
+		}
+		return
+	default:
+		log.Info("benchmark", "full", full, "prefill_tps", math.Round(res.prefill), "decode_tps_per_request", res.decode)
+		if full {
+			f.book.SetBenchmark(k, d.Slots, res.prefill, res.decode, time.Now())
+		} else {
+			ratio = res.prefill / old.PrefillTPS
+			if r, ok := res.decode[1]; ok {
+				ratio = r / old.DecodeAt(1)
+			}
+		}
+		if err := f.store.AddBenchmark(ctx, store.Benchmark{At: time.Now(), Worker: w.ID, Machine: c.Hello.Machine, Key: k, PrefillTPS: res.prefill, Decode: res.decode}); err != nil {
+			log.Warn("saving benchmark", "err", err)
+		}
+	}
+
+	f.mu.Lock()
+	if w.status != tunnel.Ready || w.removing || ctx.Err() != nil {
+		f.mu.Unlock()
+		return
+	}
+	w.ready, w.readyAt = true, time.Now()
+	delete(f.deps, w.Model+"/"+w.Deployment)
+	f.mu.Unlock()
+	f.sched.AddWorker(&sched.Worker{
+		ID: w.ID, Key: k, Machine: c.Hello.Machine, Reliable: c.Hello.Reliable, Slots: d.Slots,
+		KVBlocks: d.Engine.KVCacheTokens / 256, Transport: c,
+	})
+	f.sched.ObserveSpeed(w.ID, ratio)
+	// The worker may have begun to leave meanwhile.
+	f.mu.Lock()
+	gone := w.status != tunnel.Ready || w.removing
+	f.mu.Unlock()
+	if gone {
+		f.sched.Drain(w.ID)
+	}
+	log.Info("worker in service")
+}
+
+// failed records a worker that cannot be used and has its job removed. A
+// failure before the worker was in service holds back its deployment; one
+// after counts only against the machine.
+func (f *Fleet) failed(w *member, machine, stage string) {
+	now := time.Now()
+	f.sched.Drain(w.ID)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if w.removing {
+		return
+	}
+	w.removing = true
+	if w.ready {
+		stage = "serving"
+	}
+	f.met.WorkerFailures.WithLabelValues(w.Model, w.Deployment, stage).Inc()
+	if machine != "" {
+		f.strikes[machine] = append(f.strikes[machine], now)
+	}
+	if w.ready {
+		f.Kick()
+		return
+	}
+	k := w.Model + "/" + w.Deployment
+	ds := f.deps[k]
+	if ds == nil {
+		ds = &depState{}
+		f.deps[k] = ds
+	}
+	ds.failures++
+	ds.until = now.Add(min(minBackoff<<min(ds.failures-1, 10), maxBackoff))
+	f.Kick()
+}
+
+// avoid lists the machines that keep failing. The caller holds the lock.
+func (f *Fleet) avoid(now time.Time) []string {
+	var out []string
+	for m, ts := range f.strikes {
+		ts = slices.DeleteFunc(ts, func(t time.Time) bool { return now.Sub(t) > strikeWindow })
+		if len(ts) == 0 {
+			delete(f.strikes, m)
+			continue
+		}
+		f.strikes[m] = ts
+		if len(ts) >= strikes {
+			out = append(out, m)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Run reconciles and scales until ctx ends.
+func (f *Fleet) Run(ctx context.Context) {
+	tick := time.NewTicker(f.cfg.Scaling.Interval.D())
+	defer tick.Stop()
+	for {
+		f.step(ctx)
+		last := time.Now()
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		case <-f.kick:
+			// Let whatever caused this finish arriving, and spare the schedd.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(max(250*time.Millisecond, time.Second-time.Since(last))):
+			}
+		case id := <-f.quarantined:
+			f.mu.Lock()
+			w := f.workers[id]
+			machine := ""
+			if w != nil && w.conn != nil {
+				machine = w.conn.Hello.Machine
+			}
+			f.mu.Unlock()
+			if w != nil {
+				f.log.Error("worker keeps failing requests; replacing it", "worker", id, "machine", machine)
+				f.failed(w, machine, "serving")
+			}
+		}
+	}
+}
+
+func (f *Fleet) step(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	jobs, err := f.pool.List(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			f.met.PoolErrors.WithLabelValues("list").Inc()
+			f.log.Error("cannot list jobs", "err", err)
+		}
+		return
+	}
+	f.reconcile(ctx, jobs)
+	for _, m := range f.cfg.Models {
+		f.scale(ctx, m)
+	}
+}
+
+// reconcile compares what the queue has with what it should have.
+func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
+	now := time.Now()
+	endpoints := encode(f.endpoints())
+	remove := map[string][]string{} // reason: job IDs
+	var forget []string
+	type failure struct {
+		w              *member
+		machine, stage string
+		// ended is whether a finished job is waiting to be read and removed.
+		ended bool
+	}
+	var failures []failure
+
+	byWorker := map[string]pool.Job{}
+	for _, j := range jobs {
+		byWorker[j.WorkerID] = j
+	}
+	f.mu.Lock()
+	for _, j := range jobs {
+		if f.workers[j.WorkerID] == nil && j.State != pool.Done {
+			remove["not known to the router"] = append(remove["not known to the router"], j.ID)
+		}
+	}
+	for id, w := range f.workers {
+		j, ok := byWorker[id]
+		if !ok || j.State == pool.Done {
+			// A worker that is still connected is on its way out; its
+			// connection ends first.
+			if w.conn == nil || w.removing {
+				forget = append(forget, id)
+			}
+			if !w.connected && !w.removing {
+				if ok && j.Machine != "" {
+					w.job.Machine = j.Machine
+				}
+				failures = append(failures, failure{w, w.job.Machine, "connect", ok})
+			}
+			continue
+		}
+		if j.State == pool.Idle && (w.job.State != pool.Idle || !w.seen) {
+			w.idle = now
+		}
+		w.job, w.seen, w.JobID = j, true, j.ID
+		if w.ready && !j.StartedAt.IsZero() && !j.StartedAt.Equal(w.measured) {
+			w.measured = j.StartedAt
+			k := perf.Key{Hardware: w.conn.Hello.Hardware, Model: w.Model, Deployment: w.Deployment}
+			d := w.readyAt.Sub(j.StartedAt)
+			f.book.ObserveStartup(k, d)
+			f.met.Startup.WithLabelValues(w.Model, k.Hardware, w.Deployment).Observe(d.Seconds())
+		}
+		m := f.cfg.Model(w.Model)
+		switch {
+		case w.removing:
+			remove["replaced by the router"] = append(remove["replaced by the router"], j.ID)
+		case m == nil || m.Name != w.Model || m.Deployment(w.Deployment) == nil:
+			w.removing = true
+			remove["no longer configured"] = append(remove["no longer configured"], j.ID)
+		case j.State == pool.Held:
+			f.log.Error("worker job held", "worker", id, "job", j.ID, "machine", j.Machine, "reason", j.Reason)
+			failures = append(failures, failure{w, j.Machine, "held", false})
+		case w.conn == nil && w.Endpoints != endpoints:
+			w.removing = true
+			remove["the router's address changed"] = append(remove["the router's address changed"], j.ID)
+		case w.conn == nil && j.State == pool.Running && now.Sub(j.StartedAt) > f.cfg.Scaling.StartupTimeout.D() && now.Sub(w.idle) > f.cfg.Workers.OrphanTimeout.D():
+			failures = append(failures, failure{w, j.Machine, "connect", false})
+		case !w.drainBy.IsZero() && (now.After(w.drainBy) || f.idleNow(w)):
+			w.removing = true
+			remove["no longer needed"] = append(remove["no longer needed"], j.ID)
+		}
+	}
+	for _, id := range forget {
+		delete(f.workers, id)
+	}
+	f.mu.Unlock()
+
+	for _, x := range failures {
+		if x.stage == "connect" {
+			f.postMortem(ctx, x.w, x.machine, x.ended)
+		}
+		f.failed(x.w, x.machine, x.stage)
+	}
+	for _, id := range forget {
+		if err := f.store.DeleteWorker(ctx, id); err != nil {
+			f.log.Warn("forgetting worker", "worker", id, "err", err)
+		}
+	}
+	for reason, ids := range remove {
+		f.log.Info("removing jobs", "jobs", ids, "reason", reason)
+		if err := f.pool.Remove(ctx, ids, "htc-llm-router: "+reason); err != nil {
+			f.met.PoolErrors.WithLabelValues("remove").Inc()
+			f.log.Error("cannot remove jobs", "jobs", ids, "err", err)
+		}
+	}
+}
+
+// postMortem logs why a worker never connected. Only the job knows.
+func (f *Fleet) postMortem(ctx context.Context, w *member, machine string, ended bool) {
+	log := f.log.With("worker", w.ID, "job", w.JobID, "machine", machine)
+	if !ended {
+		log.Error("worker never connected")
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	text, err := f.pool.Log(ctx, w.JobID)
+	if err != nil {
+		f.met.PoolErrors.WithLabelValues("log").Inc()
+		log.Error("worker never connected, and its output cannot be read", "err", err)
+	} else {
+		log.Error("worker never connected", "stderr", text)
+	}
+	if err := f.pool.Remove(ctx, []string{w.JobID}, "htc-llm-router: finished"); err != nil {
+		log.Warn("cannot remove a finished job", "err", err)
+	}
+}
+
+// idleNow reports whether a draining worker has nothing left to do.
+func (f *Fleet) idleNow(w *member) bool {
+	for _, s := range f.sched.Stats(w.Model).Workers {
+		if s.ID == w.ID {
+			return s.Inflight == 0
+		}
+	}
+	return true
+}
+
+func encode(e tunnel.Endpoints) string {
+	e.CCBToken = ""
+	b, _ := json.Marshal(e) // strings only; cannot fail
+	return string(b)
+}
+
+func (f *Fleet) scale(ctx context.Context, m *config.Model) {
+	now := time.Now()
+	st := f.sched.Stats(m.Name)
+	d := demand{
+		interactiveRate: st.Rate[sched.Interactive], batchRate: st.Rate[sched.Batch],
+		interactiveQueue: st.QueuedWork[sched.Interactive], batchQueue: st.QueuedWork[sched.Batch],
+		interactiveCount: st.Queued[sched.Interactive], batchCount: st.Queued[sched.Batch],
+	}
+	capacity := 0.0
+	var ready []sched.WorkerStat
+	for _, w := range st.Workers {
+		d.inflight += w.Inflight
+		if w.State == sched.Ready.String() {
+			capacity += w.Speed
+			ready = append(ready, w)
+		}
+	}
+
+	f.mu.Lock()
+	deps := f.supply(m, now)
+	if len(deps) > 0 {
+		d.startup = time.Duration(f.book.ForDeployment(m.Name, deps[0].name).StartupSeconds * float64(time.Second))
+	}
+	add := grow(f.cfg.Scaling, m.MinWorkers, m.MaxWorkers, d, deps)
+	avoid := f.avoid(now)
+	f.mu.Unlock()
+
+	priority := 0
+	if d.interactiveCount > 0 {
+		priority = 10
+	}
+	for _, name := range add {
+		if err := f.submit(ctx, m, m.Deployment(name), avoid, priority); err != nil {
+			f.met.PoolErrors.WithLabelValues("submit").Inc()
+			f.log.Error("cannot submit worker", "model", m.Name, "deployment", name, "err", err)
+			break
+		}
+	}
+	if len(add) == 0 {
+		f.shrink(m, d, capacity, ready, deps, now)
+	}
+}
+
+func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deployment, avoid []string, priority int) error {
+	ep := f.endpoints()
+	if len(ep.Direct) == 0 && len(ep.CCB) == 0 {
+		return errors.New("no connection broker has accepted this router yet")
+	}
+	id := strings.ToLower(rand.Text()[:12])
+	secret := rand.Text()
+	boot, err := json.Marshal(tunnel.Bootstrap{ //nolint:gosec // the job needs its secret; HTCondor keeps the file private
+		Instance: f.cfg.Instance, WorkerID: id, Secret: secret, RouterPin: f.pin, Endpoints: ep,
+		Model: m.Name, Deployment: d.Name, ModelPath: d.ModelPath, ContextLength: m.ContextLength, Slots: d.Slots,
+		Command: d.Engine.Command, Env: d.Engine.Env, HealthPath: d.Engine.Health,
+		StartupTimeout: f.cfg.Scaling.StartupTimeout.D(), OrphanTimeout: f.cfg.Workers.OrphanTimeout.D(),
+		Grace: f.cfg.Workers.Grace.D(), Hardware: d.Hardware, ReliableAttr: f.cfg.Workers.ReliableAttr,
+	})
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	w := &member{
+		Worker: store.Worker{ID: id, Model: m.Name, Deployment: d.Name, SecretHash: tunnel.HashSecret(secret), Endpoints: encode(ep), SubmittedAt: now},
+		idle:   now, job: pool.Job{WorkerID: id, State: pool.Idle},
+	}
+	// Known before it is submitted, so that it cannot connect as a stranger.
+	if err := f.store.PutWorker(ctx, w.Worker); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.workers[id] = w
+	f.mu.Unlock()
+
+	job, err := f.pool.Submit(ctx, pool.Spec{
+		Instance: f.cfg.Instance, WorkerID: id, Model: m.Name, Deployment: d.Name, Bootstrap: boot,
+		Binary: f.cfg.Workers.Binaries[d.Platform], ModelURL: d.ModelURL, Requirements: d.Requirements,
+		Submit: d.Submit, Avoid: avoid, Priority: priority,
+	})
+	if err != nil {
+		f.mu.Lock()
+		delete(f.workers, id)
+		f.mu.Unlock()
+		return errors.Join(err, f.store.DeleteWorker(ctx, id))
+	}
+	f.met.Submitted.WithLabelValues(m.Name, d.Name).Inc()
+	f.log.Info("submitted worker", "worker", id, "job", job, "model", m.Name, "deployment", d.Name, "avoiding", avoid)
+	f.mu.Lock()
+	w.JobID, w.job.ID = job, job
+	rec := w.Worker
+	f.mu.Unlock()
+	return f.store.PutWorker(ctx, rec)
+}
+
+// shrink gives up one worker when the load has fit without it for a while.
+func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sched.WorkerStat, deps []supply, now time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	total, idle := 0, 0
+	for _, s := range deps {
+		total += s.ready + s.pending
+		idle += s.idle
+	}
+	if total > m.MaxWorkers && total-idle >= m.MaxWorkers {
+		// A deployment that could not get a machine was passed over for another
+		// one, which did.
+		for _, w := range f.workers {
+			if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle {
+				f.retire(w, now, 0)
+			}
+		}
+		return
+	}
+	// Give up what helps least: an idle job, then the worker with the least to
+	// do, the least reliable one and the slowest one.
+	var victim *member
+	if total > m.MinWorkers {
+		if surplus(f.cfg.Scaling, d, capacity, 0) && (len(ready) > 0 || d.interactiveCount+d.batchCount == 0) {
+			for _, w := range f.workers {
+				if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle {
+					victim = w
+					break
+				}
+			}
+		}
+		if victim == nil {
+			sort.Slice(ready, func(i, j int) bool {
+				a, b := ready[i], ready[j]
+				if a.Inflight != b.Inflight {
+					return a.Inflight < b.Inflight
+				}
+				if a.Reliable != b.Reliable {
+					return b.Reliable
+				}
+				return a.Speed < b.Speed
+			})
+			if len(ready) > 0 && surplus(f.cfg.Scaling, d, capacity, ready[0].Speed) {
+				victim = f.workers[ready[0].ID]
+			}
+		}
+	}
+	if victim == nil {
+		delete(f.surplus, m.Name)
+		return
+	}
+	since, ok := f.surplus[m.Name]
+	if !ok {
+		f.surplus[m.Name] = now
+		return
+	}
+	if now.Sub(since) < f.cfg.Scaling.IdleTimeout.D() {
+		return
+	}
+	delete(f.surplus, m.Name)
+	f.log.Info("giving up a worker", "worker", victim.ID, "model", m.Name)
+	f.retire(victim, now, drainLimit)
+}
+
+// retire removes a worker once its requests are done. The caller holds the lock.
+func (f *Fleet) retire(w *member, now time.Time, limit time.Duration) {
+	if w.conn != nil {
+		f.sched.Drain(w.ID)
+		w.drainBy = now.Add(limit)
+	} else {
+		w.drainBy = now
+	}
+	f.Kick()
+}
+
+// Member describes a worker job for display.
+type Member struct {
+	ID          string    `json:"id"`
+	Job         string    `json:"job"`
+	Model       string    `json:"model"`
+	Deployment  string    `json:"deployment"`
+	JobState    string    `json:"job_state"`
+	State       string    `json:"state"`
+	Machine     string    `json:"machine,omitempty"`
+	Hardware    string    `json:"hardware,omitempty"`
+	Via         string    `json:"via,omitempty"`
+	InService   bool      `json:"in_service"`
+	SubmittedAt time.Time `json:"submitted_at"`
+}
+
+// Members lists every worker job.
+func (f *Fleet) Members() []Member {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]Member, 0, len(f.workers))
+	for _, w := range f.workers {
+		v := Member{ID: w.ID, Job: w.JobID, Model: w.Model, Deployment: w.Deployment, JobState: string(w.job.State),
+			State: "waiting", Machine: w.job.Machine, InService: w.ready, SubmittedAt: w.SubmittedAt}
+		if w.conn != nil {
+			v.State, v.Machine, v.Hardware, v.Via = string(w.status), w.conn.Hello.Machine, w.conn.Hello.Hardware, w.conn.Via
+		}
+		if w.removing {
+			v.State = "removing"
+		}
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].SubmittedAt.Before(out[j].SubmittedAt) })
+	return out
+}

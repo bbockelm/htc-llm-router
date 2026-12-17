@@ -1,0 +1,96 @@
+groups:
+  # How busy and how fair each model is. Busy is the fraction of slots in service
+  # that ran a request. Fair is what a user got over what an even division by
+  # weight among the users of their class who had requests would have given them.
+  - name: htc-llm-router-records
+    rules:
+      - record: htc_llm:utilization:ratio_rate30m
+        expr: |
+          sum by (model) (rate(htc_llm_busy_slot_seconds_total[30m]))
+            / sum by (model) (rate(htc_llm_slot_seconds_total[30m]))
+      - record: htc_llm:queue_occupied:ratio_rate30m
+        expr: rate(htc_llm_queue_occupied_seconds_total[30m])
+      - record: htc_llm:user_fair_share:ratio6h
+        expr: |
+          increase(htc_llm_user_gpu_seconds_total[6h])
+            / (increase(htc_llm_user_fair_gpu_seconds_total[6h]) > 0)
+
+  - name: htc-llm-router
+    rules:
+      - alert: LLMWorkerSlow
+        expr: htc_llm_worker_speed_ratio < 0.5 and on (worker) htc_llm_worker_inflight > 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.machine }} runs {{ $labels.model }} at {{ $value | humanizePercentage }} of the speed of other {{ $labels.hardware }} machines"
+
+      - alert: LLMHardwareSlow
+        expr: |
+          histogram_quantile(0.5, sum by (le, model, hardware, deployment) (rate(htc_llm_decode_speed_ratio_bucket[30m]))) < 0.7
+        for: 30m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.model }} on {{ $labels.hardware }} has slowed to {{ $value | humanizePercentage }} of its profile"
+
+      - alert: LLMFirstTokenSlow
+        expr: |
+          histogram_quantile(0.95, sum by (le, model) (rate(htc_llm_time_to_first_token_seconds_bucket{class="interactive"}[10m]))) > 10
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "95th percentile time to first token for {{ $labels.model }} is {{ $value | humanizeDuration }}"
+
+      - alert: LLMInteractiveWaiting
+        expr: htc_llm_oldest_queued_seconds{class="interactive"} > 120
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "An interactive request for {{ $labels.model }} has waited {{ $value | humanizeDuration }}"
+
+      - alert: LLMSaturated
+        expr: sum by (model) (rate(htc_llm_throttled_total[10m])) > 0 and on (model) htc_llm_growable == 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.model }} cannot get more workers and is refusing requests"
+
+      - alert: LLMWorkersFailing
+        expr: sum by (model, deployment, stage) (increase(htc_llm_worker_failures_total[1h])) >= 3
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $value | humanize }} workers of {{ $labels.model }}/{{ $labels.deployment }} failed ({{ $labels.stage }}) in an hour"
+
+      - alert: LLMWorkersVanishing
+        expr: |
+          sum by (model, hardware) (increase(htc_llm_workers_lost_total[1h]))
+            > 2 * sum by (model, hardware) (increase(htc_llm_workers_lost_total[1d])) / 24 + 3
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.hardware }} machines running {{ $labels.model }} are disappearing unusually often"
+
+      - alert: LLMStreamsBroken
+        expr: sum by (model) (increase(htc_llm_resumed_streams_total{result="impossible"}[1h])) > 5
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $value | humanize }} streams of {{ $labels.model }} broke off in an hour"
+
+      - alert: LLMQueueUnreachable
+        expr: increase(htc_llm_pool_errors_total[10m]) > 5
+        labels: {severity: critical}
+        annotations:
+          summary: "The router cannot {{ $labels.op }} jobs at its schedd"
+
+      - alert: LLMUserShortchanged
+        expr: |
+          htc_llm:user_fair_share:ratio6h < 0.5
+            and increase(htc_llm_user_fair_gpu_seconds_total[6h]) > 600
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.user }} got {{ $value | humanizePercentage }} of a fair share of {{ $labels.model }} ({{ $labels.class }}) over 6 hours"
+
+      - alert: LLMBusyWithoutQueue
+        expr: htc_llm:utilization:ratio_rate30m < 0.05 and on (model) sum by (model) (htc_llm_workers{state="in_service"}) > 1
+        for: 1h
+        labels: {severity: info}
+        annotations:
+          summary: "{{ $labels.model }} keeps more than one worker but used {{ $value | humanizePercentage }} of its slots for an hour"

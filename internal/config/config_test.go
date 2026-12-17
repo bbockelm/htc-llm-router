@@ -1,0 +1,140 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestExamplesAreValid(t *testing.T) {
+	for _, f := range []string{"htc-llm-router.conf", "local.conf"} {
+		c, err := Load(Options{File: filepath.Join("..", "..", "examples", f)})
+		if err != nil {
+			t.Error(err)
+			continue
+		}
+		if len(c.Warnings) > 0 {
+			t.Errorf("%s: %v", f, c.Warnings)
+		}
+		if !filepath.IsAbs(c.StateDir) {
+			t.Errorf("%s: state directory %s is relative", f, c.StateDir)
+		}
+	}
+	c, _ := Load(Options{File: filepath.Join("..", "..", "examples", "htc-llm-router.conf")})
+	m := c.Model("default")
+	spark, mac := m.Deployment("spark"), m.Deployment("mac")
+	if m.Name != "qwen3-30b" || spark.Slots != 8 || spark.MaxWorkers != 4 || spark.Submit["request_gpus"] != "1" ||
+		spark.Expect.Startup.D() != 10*time.Minute || spark.Engine.Command[2] != "{{.ModelPath}}" || len(spark.Engine.Command) != 15 ||
+		mac.Engine.Env["PATH"] != "/opt/homebrew/bin:/usr/bin:/bin" || c.Hardware["NVIDIA GB10"].Weight != 1 || c.Fairshare.Weights["teaching"] != 3 {
+		t.Errorf("%+v\n%+v\n%+v", m, spark, mac)
+	}
+}
+
+const small = `
+LLM_ROUTER_WORKER_LISTEN = :1
+LLM_ROUTER_WORKER_ADVERTISE = h:1
+LLM_ROUTER_WORKER_BINARIES = linux/arm64=/w
+LLM_ROUTER_STATE_DIR = /s
+LLM_ROUTER_MODELS = m
+LLM_MODEL_m_DEPLOYMENTS = d
+LLM_DEPLOYMENT_m_d_MODEL_URL = osdf:///a/b/model.gguf?x=1
+LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x
+`
+
+func load(t *testing.T, text string) (*Config, error) {
+	t.Helper()
+	f := filepath.Join(t.TempDir(), "condor_config")
+	if err := os.WriteFile(f, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return Load(Options{File: f})
+}
+
+func TestDefaults(t *testing.T) {
+	c, err := load(t, small)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := c.Models[0].Deployments[0]
+	if d.ModelPath != "model.gguf" || d.Platform != "linux/arm64" || d.Slots != 4 || *c.Queue.InteractiveReserve != 1 ||
+		c.Fairshare.HalfLife.D() != time.Hour || c.Models[0].Name != "m" || c.API.Listen != "127.0.0.1:8080" {
+		t.Errorf("%+v", d)
+	}
+}
+
+func TestHTCondorSyntax(t *testing.T) {
+	t.Setenv("_CONDOR_LLM_ROUTER_MAX_ATTEMPTS", "7")
+	c, err := load(t, small+`
+LLM_ROUTER_INTERACTIVE_MAX_WAIT = 2 * $(MINUTE)
+LLM_ROUTER_BATCH_TIMEOUT = 90m
+LLM_ROUTER_USER_METRICS = false
+LLM_ROUTER_INTERACTIVE_RESERVE = 0
+LLM_ROUTER_KEEPALIVE = 15
+LLM_ROUTER.LLM_ROUTER_DEFAULT_USER_WEIGHT = 0.5
+LLM_ROUTER_DEFAULT_USER_WEIGHT = 0.25
+CCB_ADDRESS = cm.example.org
+LLM_ROUTER_USER_WEIGHTS = alice@example.org = 2, bob=0.5
+LLM_DEPLOYMENT_d_SLOTS = 6
+LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = /bin/sh -c 'exec x --name ''{{.Model}}'' -c {{.TotalContext}}'
+LLM_DEPLOYMENT_m_d_ENGINE_ENV = A=1 B='x y'
+LLM_DEPLOYMENT_m_d_SUBMIT @=end
+  # resources
+  request_gpus = 1
+  +Project = "llm"
+@end
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := c.Models[0].Deployments[0]
+	if c.Queue.Interactive.MaxWait.D() != 2*time.Minute || c.Queue.Batch.Timeout.D() != 90*time.Minute ||
+		*c.API.UserMetrics || *c.Queue.InteractiveReserve != 0 || c.API.Keepalive.D() != 15*time.Second ||
+		c.Fairshare.DefaultWeight != 0.5 || c.API.MaxAttempts != 7 {
+		t.Errorf("router: %+v %+v %+v", c.Queue, c.API, c.Fairshare)
+	}
+	if !slices.Equal(c.Workers.CCB.Brokers, []string{"cm.example.org:9618"}) || c.Fairshare.Weights["alice@example.org"] != 2 {
+		t.Errorf("brokers %v, weights %v", c.Workers.CCB.Brokers, c.Fairshare.Weights)
+	}
+	if want := []string{"/bin/sh", "-c", "exec x --name '{{.Model}}' -c {{.TotalContext}}"}; !slices.Equal(d.Engine.Command, want) {
+		t.Errorf("command %q", d.Engine.Command)
+	}
+	if d.Slots != 6 || d.Engine.Env["B"] != "x y" || d.Submit["request_gpus"] != "1" || d.Submit["+Project"] != `"llm"` || len(d.Submit) != 2 {
+		t.Errorf("deployment %+v", d)
+	}
+}
+
+func TestMistakesAreReported(t *testing.T) {
+	for _, x := range []struct{ extra, want string }{
+		{"LLM_DEPLOYMENT_m_d_PLATFORM = linux/riscv64", "LLM_ROUTER_WORKER_BINARIES has no entry"},
+		{"LLM_DEPLOYMENT_m_d_SUBMIT = Requirements = x", "set by the router"},
+		{"LLM_DEPLOYMENT_m_d_SLOTS = many", "LLM_DEPLOYMENT_m_d_SLOTS = many: not a number"},
+		{"LLM_ROUTER_SCALING_INTERVAL = soon", "LLM_ROUTER_SCALING_INTERVAL"},
+		{"LLM_ROUTER_STATE_DIR = state", "absolute path"},
+		{"LLM_ROUTER_MODELS = m m-2", "letters and digits"},
+		{"LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x 'y", "unbalanced"},
+	} {
+		_, err := load(t, small+x.extra+"\n")
+		if err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v", x.extra, err)
+		}
+	}
+}
+
+func TestUnusedKnobsAreReported(t *testing.T) {
+	c, err := load(t, small+`
+LLM_ROUTER_SCALING_INTERVALL = 5
+LLM_MODEL_old_NAME = gone
+LLM_VLLM_IMAGE = something
+LLM_ROUTER_LOG = $(LOG)/LLMRouterLog
+LLM_ROUTER_UPDATE_INTERVAL = 60
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Warnings) != 2 || !strings.Contains(c.Warnings[0], "LLM_MODEL_old_NAME") || !strings.Contains(c.Warnings[1], "INTERVALL") {
+		t.Errorf("%q", c.Warnings)
+	}
+}

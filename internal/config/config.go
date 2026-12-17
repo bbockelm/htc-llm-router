@@ -1,0 +1,514 @@
+// Package config reads the router's settings from the HTCondor configuration.
+//
+// Router settings are LLM_ROUTER_* knobs, read with the subsystem LLM_ROUTER,
+// so that LLM_ROUTER.<knob> and _CONDOR_<knob> work as for any daemon. Models
+// are listed in LLM_ROUTER_MODELS and described by LLM_MODEL_<tag>_* knobs;
+// their deployments by LLM_DEPLOYMENT_<model>_<deployment>_* knobs, or
+// LLM_DEPLOYMENT_<deployment>_* to share one between models.
+package config
+
+import (
+	"errors"
+	"fmt"
+	"net/url"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	hconfig "github.com/htcondor/golang-htcondor/config"
+)
+
+// Duration is a time.Duration. In the configuration it is a number of seconds,
+// which may be an expression such as 15 * $(MINUTE), or a Go duration such as
+// 90s.
+type Duration time.Duration
+
+// D returns the value as a time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// Config is the router's configuration.
+type Config struct {
+	// Instance tags the jobs this router owns, so that two routers can share
+	// one access point.
+	Instance string `knob:"INSTANCE"`
+	// StateDir holds the SQLite database and the worker-facing TLS key.
+	StateDir string `knob:"STATE_DIR"`
+	// Pool is where workers run: "htcondor", or "local" for processes on this
+	// machine.
+	Pool string `knob:"POOL"`
+
+	API       API       `knob:"*"`
+	Workers   Workers   `knob:"*"`
+	HTCondor  HTCondor  `knob:"*"`
+	Fairshare Fairshare `knob:"*"`
+	Queue     Queue     `knob:"*"`
+	Scaling   Scaling   `knob:"*"`
+	// Hardware is LLM_ROUTER_HARDWARE_WEIGHTS: "name = weight" pairs, comma
+	// separated, since hardware names have spaces.
+	Hardware HardwareMap `knob:"HARDWARE_WEIGHTS"`
+	// Models are listed by tag in LLM_ROUTER_MODELS.
+	Models []*Model
+
+	// Warnings name knobs that look like the router's but are not used.
+	Warnings []string
+	htc      *hconfig.Config
+}
+
+// API configures the client-facing HTTP server.
+type API struct {
+	Listen string `knob:"API_LISTEN"`
+	// URL is where clients reach the API, for the collector ad.
+	URL string `knob:"API_URL"`
+	// MetricsListen serves /metrics and /status.
+	MetricsListen string `knob:"METRICS_LISTEN"`
+	TLSCert       string `knob:"API_TLS_CERT"`
+	TLSKey        string `knob:"API_TLS_KEY"`
+	// KeyFile holds the bearer keys the front end may present, one per line.
+	KeyFile string `knob:"API_KEY_FILE"`
+	// UserHeaders are tried in order; the first one present names the user.
+	UserHeaders     []string `knob:"USER_HEADERS"`
+	DefaultUser     string   `knob:"DEFAULT_USER"`
+	PriorityHeader  string   `knob:"PRIORITY_HEADER"`
+	DefaultPriority string   `knob:"DEFAULT_PRIORITY"`
+	MaxBodyBytes    int64    `knob:"MAX_BODY_BYTES"`
+	// Keepalive is how long a streaming client waits in silence before the
+	// router commits to a 200 and starts sending SSE comments.
+	Keepalive Duration `knob:"KEEPALIVE"`
+	// MaxAttempts bounds how many workers one request may be tried on.
+	MaxAttempts int `knob:"MAX_ATTEMPTS"`
+	// UserMetrics publishes per-user series.
+	UserMetrics *bool `knob:"USER_METRICS"`
+}
+
+// Workers configures how workers reach the router.
+type Workers struct {
+	// Listen accepts worker connections directly. Empty disables it.
+	Listen string `knob:"WORKER_LISTEN"`
+	// Advertise are the host:port addresses workers dial.
+	Advertise []string `knob:"WORKER_ADVERTISE"`
+	CCB       CCB      `knob:"*"`
+	// Binaries maps GOOS/GOARCH to the htc-llm-worker built for it, written
+	// platform=path.
+	Binaries Pairs `knob:"WORKER_BINARIES"`
+	// OrphanTimeout is how long a worker lives without the router.
+	OrphanTimeout Duration `knob:"WORKER_ORPHAN_TIMEOUT"`
+	// Grace is how long a worker told to leave lets its requests finish.
+	Grace Duration `knob:"WORKER_GRACE"`
+	// ReliableAttr is the machine ad attribute that marks a host as one that
+	// does not disappear.
+	ReliableAttr string `knob:"RELIABLE_ATTR"`
+}
+
+// CCB registers the router with HTCondor connection brokers, for a router that
+// cannot accept connections.
+type CCB struct {
+	// Brokers come from CCB_ADDRESS, as for any daemon. Empty disables CCB.
+	Brokers []string `knob:"=CCB_ADDRESS"`
+	// WorkerTokenFile is an IDTOKEN given to workers for the broker. It needs
+	// READ and nothing else. Without one, workers connect unauthenticated,
+	// which a broker that requires authentication refuses.
+	WorkerTokenFile string `knob:"WORKER_CCB_TOKEN_FILE"`
+}
+
+// HTCondor locates the access point. Authentication comes from the ordinary
+// HTCondor configuration.
+type HTCondor struct {
+	// Schedd is the schedd's name; empty means the local one.
+	Schedd string `knob:"SCHEDD_NAME"`
+	// Collector is COLLECTOR_HOST.
+	Collector string `knob:"=COLLECTOR_HOST"`
+	// ScheddAddress skips the collector.
+	ScheddAddress string `knob:"SCHEDD_ADDRESS"`
+}
+
+// Fairshare configures how usage is accounted.
+type Fairshare struct {
+	HalfLife Duration `knob:"FAIRSHARE_HALF_LIFE"`
+	// Weights are the users' shares; a user with weight 2 gets twice as much.
+	// Written user = weight, comma separated.
+	Weights       Weights `knob:"USER_WEIGHTS"`
+	DefaultWeight float64 `knob:"DEFAULT_USER_WEIGHT"`
+}
+
+// ClassLimits bound one priority class's queue.
+type ClassLimits struct {
+	// MaxWait is the predicted wait above which a saturated model throttles.
+	MaxWait Duration `knob:"MAX_WAIT"`
+	// MaxQueued bounds one user's waiting requests for one model.
+	MaxQueued int `knob:"MAX_QUEUED_PER_USER"`
+	// Timeout is the longest a request waits before it is refused.
+	Timeout Duration `knob:"TIMEOUT"`
+}
+
+// Queue configures admission and preemption.
+type Queue struct {
+	Interactive ClassLimits `knob:"INTERACTIVE_*"`
+	Batch       ClassLimits `knob:"BATCH_*"`
+	// InteractiveReserve is how many slots of each worker batch may not use.
+	InteractiveReserve *int `knob:"INTERACTIVE_RESERVE"`
+	// MaxPreemptions is how often one batch request may be pushed off a
+	// worker by interactive ones.
+	MaxPreemptions *int `knob:"MAX_PREEMPTIONS"`
+}
+
+// Scaling configures the number of workers.
+type Scaling struct {
+	Interval Duration `knob:"SCALING_INTERVAL"`
+	// TargetUtilization is the load interactive capacity is sized for.
+	TargetUtilization float64 `knob:"TARGET_UTILIZATION"`
+	// InteractiveDrain and BatchDrain are how soon a backlog should be gone.
+	InteractiveDrain Duration `knob:"INTERACTIVE_DRAIN"`
+	BatchDrain       Duration `knob:"BATCH_DRAIN"`
+	// IdleTimeout is how long surplus capacity is kept.
+	IdleTimeout Duration `knob:"IDLE_TIMEOUT"`
+	// StarvedAfter is how long a job may sit idle before the next deployment
+	// is tried.
+	StarvedAfter Duration `knob:"STARVED_AFTER"`
+	// StartupTimeout bounds job start to engine ready, download included.
+	StartupTimeout Duration `knob:"STARTUP_TIMEOUT"`
+	// MaxIdleJobs bounds the idle jobs of one deployment.
+	MaxIdleJobs int `knob:"MAX_IDLE_JOBS"`
+	// ProfileMaxAge is how old a benchmark may be before it is repeated.
+	ProfileMaxAge Duration `knob:"PROFILE_MAX_AGE"`
+}
+
+// Hardware describes one kind of machine.
+type Hardware struct {
+	// Weight is what an hour of this GPU is worth in normalized GPU hours.
+	Weight float64
+}
+
+// Model is one model offered to clients.
+type Model struct {
+	// Tag names the model in knob names. Name, by default the tag, is what
+	// clients ask for.
+	Tag           string
+	Name          string   `knob:"NAME"`
+	Aliases       []string `knob:"ALIASES"`
+	Description   string   `knob:"DESCRIPTION"`
+	APIs          []string `knob:"APIS"`
+	ContextLength int      `knob:"CONTEXT_LENGTH"`
+	MinWorkers    int      `knob:"MIN_WORKERS"`
+	MaxWorkers    int      `knob:"MAX_WORKERS"`
+	// ReferenceHardware is the hardware whose speed prices this model.
+	ReferenceHardware string `knob:"REFERENCE_HARDWARE"`
+	// Deployments are listed by tag in LLM_MODEL_<tag>_DEPLOYMENTS.
+	Deployments []*Deployment
+}
+
+// Deployment is one way to run a model: an engine, its weights, and the
+// machines that suit them.
+type Deployment struct {
+	// Name is the deployment's tag.
+	Name       string
+	Platform   string `knob:"PLATFORM"`
+	MaxWorkers int    `knob:"MAX_WORKERS"`
+	// Slots is how many requests the engine runs at once.
+	Slots int `knob:"SLOTS"`
+	// ModelURL is fetched by HTCondor file transfer, e.g. osdf:///...
+	ModelURL string `knob:"MODEL_URL"`
+	// ModelPath is where the weights are in the job's scratch directory. It
+	// defaults to the last element of ModelURL.
+	ModelPath string `knob:"MODEL_PATH"`
+	// Hardware overrides the hardware name workers detect.
+	Hardware     string `knob:"HARDWARE"`
+	Requirements string `knob:"REQUIREMENTS"`
+	// Submit holds submit commands, one per line, usually written as a
+	// heredoc: LLM_DEPLOYMENT_x_SUBMIT @=end ... @end.
+	Submit SubmitLines `knob:"SUBMIT"`
+	Engine Engine      `knob:"ENGINE_*"`
+	// Expect is used until a benchmark has been made.
+	Expect Expect `knob:"EXPECT_*"`
+}
+
+// Engine is the inference server a worker starts.
+type Engine struct {
+	// Command is split like the submit command arguments: whitespace
+	// separates words, single quotes group them. Each word is a template:
+	// {{.Model}}, {{.ModelPath}}, {{.Port}}, {{.Slots}}, {{.ContextLength}},
+	// {{.TotalContext}}.
+	Command Args `knob:"COMMAND"`
+	// Env is NAME=value words, split like Command.
+	Env    Pairs  `knob:"ENV"`
+	Health string `knob:"HEALTH"`
+	// Continuation names how the engine is asked to go on with a partial
+	// answer: "vllm", "llama.cpp", or empty for never.
+	Continuation string `knob:"CONTINUATION"`
+	// CacheSalt keeps users from sharing KV-cache entries. vLLM only.
+	CacheSalt bool `knob:"CACHE_SALT"`
+	// KVCacheTokens is how many tokens the prefix cache holds.
+	KVCacheTokens int `knob:"KV_CACHE_TOKENS"`
+}
+
+// Expect is a guess at performance.
+type Expect struct {
+	PrefillTPS float64  `knob:"PREFILL_TPS"`
+	DecodeTPS  float64  `knob:"DECODE_TPS"`
+	Startup    Duration `knob:"STARTUP"`
+}
+
+// API names a model may list.
+const (
+	APIChat        = "chat"
+	APICompletions = "completions"
+	APIResponses   = "responses"
+	APIMessages    = "messages"
+	APIEmbeddings  = "embeddings"
+)
+
+var (
+	allAPIs = []string{APIChat, APICompletions, APIResponses, APIMessages, APIEmbeddings}
+	nameRE  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]*$`)
+	// tagRE is for names that are written into job ads and file names.
+	tagRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	// submitOwned are the submit commands the router writes itself.
+	submitOwned = []string{"executable", "arguments", "transfer_input_files", "transfer_output_files",
+		"should_transfer_files", "when_to_transfer_output", "transfer_executable", "requirements",
+		"queue", "leave_in_queue", "kill_sig", "output", "error", "initialdir"}
+)
+
+func def[T comparable](p *T, v T) {
+	var zero T
+	if *p == zero {
+		*p = v
+	}
+}
+
+func (c *Config) setDefaults() {
+	def(&c.Instance, "default")
+	def(&c.Pool, "htcondor")
+
+	a := &c.API
+	def(&a.Listen, "127.0.0.1:8080")
+	def(&a.MetricsListen, "127.0.0.1:9090")
+	def(&a.PriorityHeader, "X-HTC-Priority")
+	def(&a.DefaultPriority, "interactive")
+	def(&a.MaxBodyBytes, 64<<20)
+	def(&a.Keepalive, Duration(15*time.Second))
+	def(&a.MaxAttempts, 4)
+	if len(a.UserHeaders) == 0 {
+		a.UserHeaders = []string{"X-HTC-User"}
+	}
+	if a.UserMetrics == nil {
+		a.UserMetrics = new(true)
+	}
+
+	w := &c.Workers
+	def(&w.OrphanTimeout, Duration(10*time.Minute))
+	def(&w.Grace, Duration(50*time.Second))
+	def(&w.ReliableAttr, "LLMReliable")
+
+	def(&c.Fairshare.HalfLife, Duration(time.Hour))
+	def(&c.Fairshare.DefaultWeight, 1)
+
+	q := &c.Queue
+	def(&q.Interactive.MaxWait, Duration(30*time.Second))
+	def(&q.Interactive.MaxQueued, 64)
+	def(&q.Interactive.Timeout, Duration(10*time.Minute))
+	def(&q.Batch.MaxWait, Duration(30*time.Minute))
+	def(&q.Batch.MaxQueued, 1000)
+	def(&q.Batch.Timeout, Duration(2*time.Hour))
+	if q.InteractiveReserve == nil {
+		q.InteractiveReserve = new(1)
+	}
+	if q.MaxPreemptions == nil {
+		q.MaxPreemptions = new(3)
+	}
+
+	s := &c.Scaling
+	def(&s.Interval, Duration(10*time.Second))
+	def(&s.TargetUtilization, 0.7)
+	def(&s.InteractiveDrain, Duration(30*time.Second))
+	def(&s.BatchDrain, Duration(15*time.Minute))
+	def(&s.IdleTimeout, Duration(15*time.Minute))
+	def(&s.StarvedAfter, Duration(10*time.Minute))
+	def(&s.StartupTimeout, Duration(time.Hour))
+	def(&s.MaxIdleJobs, 2)
+	def(&s.ProfileMaxAge, Duration(30*24*time.Hour))
+
+	for _, m := range c.Models {
+		if m == nil {
+			continue
+		}
+		if len(m.APIs) == 0 {
+			m.APIs = []string{APIChat, APICompletions}
+		}
+		def(&m.ContextLength, 8192)
+		def(&m.MaxWorkers, 1)
+		for _, d := range m.Deployments {
+			if d == nil {
+				continue
+			}
+			def(&d.Platform, "linux/arm64")
+			def(&d.MaxWorkers, m.MaxWorkers)
+			def(&d.Slots, 4)
+			def(&d.Engine.Health, "/health")
+			def(&d.Engine.KVCacheTokens, m.ContextLength*d.Slots)
+			def(&d.Expect.PrefillTPS, 500)
+			def(&d.Expect.DecodeTPS, 50)
+			def(&d.Expect.Startup, Duration(10*time.Minute))
+			if d.ModelPath == "" && d.ModelURL != "" {
+				d.ModelPath = urlBase(d.ModelURL)
+			}
+		}
+	}
+}
+
+func urlBase(s string) string {
+	if u, err := url.Parse(s); err == nil {
+		return path.Base(u.Path)
+	}
+	return path.Base(s)
+}
+
+func (c *Config) validate() error {
+	var errs []error
+	bad := func(f string, a ...any) { errs = append(errs, fmt.Errorf(f, a...)) }
+
+	if !tagRE.MatchString(c.Instance) {
+		bad("LLM_ROUTER_INSTANCE %q: use letters, digits, '.', '_' and '-'", c.Instance)
+	}
+	if c.Pool != "htcondor" && c.Pool != "local" {
+		bad("LLM_ROUTER_POOL %q: want htcondor or local", c.Pool)
+	}
+	if p := c.API.DefaultPriority; p != "interactive" && p != "batch" {
+		bad("LLM_ROUTER_DEFAULT_PRIORITY %q: want interactive or batch", p)
+	}
+	if (c.API.TLSCert == "") != (c.API.TLSKey == "") {
+		bad("LLM_ROUTER_API_TLS_CERT and LLM_ROUTER_API_TLS_KEY go together")
+	}
+	if c.API.MaxAttempts < 1 {
+		bad("LLM_ROUTER_MAX_ATTEMPTS must be at least 1")
+	}
+	if c.Workers.Listen == "" && len(c.Workers.CCB.Brokers) == 0 {
+		bad("set LLM_ROUTER_WORKER_LISTEN, CCB_ADDRESS or both; otherwise no worker can connect")
+	}
+	if c.Workers.Listen != "" && len(c.Workers.Advertise) == 0 {
+		bad("LLM_ROUTER_WORKER_ADVERTISE: give the address workers dial to reach LLM_ROUTER_WORKER_LISTEN")
+	}
+	if c.Fairshare.DefaultWeight < 0 {
+		bad("LLM_ROUTER_DEFAULT_USER_WEIGHT must be positive")
+	}
+	for u, w := range c.Fairshare.Weights {
+		if w <= 0 {
+			bad("LLM_ROUTER_USER_WEIGHTS: the weight of %s must be positive", u)
+		}
+	}
+	if u := c.Scaling.TargetUtilization; u <= 0 || u > 1 {
+		bad("LLM_ROUTER_TARGET_UTILIZATION must be in (0, 1]")
+	}
+	if *c.Queue.InteractiveReserve < 0 || *c.Queue.MaxPreemptions < 0 {
+		bad("LLM_ROUTER_INTERACTIVE_RESERVE and LLM_ROUTER_MAX_PREEMPTIONS cannot be negative")
+	}
+	for h, v := range c.Hardware {
+		if v.Weight <= 0 {
+			bad("LLM_ROUTER_HARDWARE_WEIGHTS: the weight of %s must be positive", h)
+		}
+	}
+	for knob, p := range map[string]string{"STATE_DIR": c.StateDir, "API_KEY_FILE": c.API.KeyFile, "API_TLS_CERT": c.API.TLSCert,
+		"API_TLS_KEY": c.API.TLSKey, "WORKER_CCB_TOKEN_FILE": c.Workers.CCB.WorkerTokenFile} {
+		if p != "" && !filepath.IsAbs(p) {
+			bad("LLM_ROUTER_%s %q: write an absolute path; $(CONFIG_ROOT) is the configuration's directory", knob, p)
+		}
+	}
+	for platform, p := range c.Workers.Binaries {
+		if !filepath.IsAbs(p) {
+			bad("LLM_ROUTER_WORKER_BINARIES: the path for %s, %q, is not absolute", platform, p)
+		}
+	}
+	if len(c.Models) == 0 {
+		bad("LLM_ROUTER_MODELS lists no models")
+	}
+	seen := map[string]bool{}
+	for i, m := range c.Models {
+		if m == nil {
+			bad("model %d is empty", i)
+			continue
+		}
+		for _, n := range append([]string{m.Name}, m.Aliases...) {
+			if !nameRE.MatchString(n) {
+				bad("LLM_MODEL_%s_NAME or _ALIASES: bad name %q", m.Tag, n)
+			}
+			if seen[n] {
+				bad("model name %q is used twice", n)
+			}
+			seen[n] = true
+		}
+		for _, a := range m.APIs {
+			if !slices.Contains(allAPIs, a) {
+				bad("LLM_MODEL_%s_APIS: unknown api %q (known: %s)", m.Tag, a, strings.Join(allAPIs, ", "))
+			}
+		}
+		if m.MinWorkers < 0 || m.MinWorkers > m.MaxWorkers {
+			bad("LLM_MODEL_%s_MIN_WORKERS must be between 0 and LLM_MODEL_%[1]s_MAX_WORKERS", m.Tag)
+		}
+		if len(m.Deployments) == 0 {
+			bad("LLM_MODEL_%s_DEPLOYMENTS lists no deployments", m.Tag)
+		}
+		names := map[string]bool{}
+		for j, d := range m.Deployments {
+			if d == nil {
+				bad("model %s: deployment %d is empty", m.Tag, j)
+				continue
+			}
+			where := fmt.Sprintf("LLM_DEPLOYMENT_%s_%s", m.Tag, d.Name)
+			if !tagRE.MatchString(d.Name) {
+				bad("%s: deployment tags are letters and digits", where)
+			}
+			if names[d.Name] {
+				bad("%s: defined twice", where)
+			}
+			names[d.Name] = true
+			if len(d.Engine.Command) == 0 {
+				bad("%s_ENGINE_COMMAND is empty", where)
+			}
+			if d.Slots < 1 || d.MaxWorkers < 1 {
+				bad("%s: SLOTS and MAX_WORKERS must be at least 1", where)
+			}
+			if c.Workers.Binaries[d.Platform] == "" {
+				bad("%s_PLATFORM: LLM_ROUTER_WORKER_BINARIES has no entry for %s", where, d.Platform)
+			}
+			if !slices.Contains([]string{"", "vllm", "llama.cpp"}, d.Engine.Continuation) {
+				bad("%s_ENGINE_CONTINUATION %q: want vllm, llama.cpp or nothing", where, d.Engine.Continuation)
+			}
+			if strings.ContainsAny(d.ModelURL+d.Requirements, "\r\n") {
+				bad("%s: MODEL_URL and REQUIREMENTS must be one line", where)
+			}
+			if strings.ContainsAny(d.ModelURL, ", ") {
+				bad("%s_MODEL_URL must be a single URL", where)
+			}
+			for k, v := range d.Submit {
+				if slices.Contains(submitOwned, strings.ToLower(strings.TrimSpace(k))) {
+					bad("%s_SUBMIT: submit command %q is set by the router", where, k)
+				}
+				if strings.ContainsAny(k+v, "\r\n") {
+					bad("%s_SUBMIT: submit command %q must be one line", where, k)
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Model returns the model with this name or alias.
+func (c *Config) Model(name string) *Model {
+	for _, m := range c.Models {
+		if m.Name == name || slices.Contains(m.Aliases, name) {
+			return m
+		}
+	}
+	return nil
+}
+
+// Deployment returns the named deployment.
+func (m *Model) Deployment(name string) *Deployment {
+	for _, d := range m.Deployments {
+		if d.Name == name {
+			return d
+		}
+	}
+	return nil
+}

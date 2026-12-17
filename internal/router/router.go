@@ -1,0 +1,319 @@
+// Package router puts the parts together.
+package router
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/PelicanPlatform/classad/classad"
+	hconfig "github.com/htcondor/golang-htcondor/config"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/bbockelm/htc-llm-router/internal/api"
+	"github.com/bbockelm/htc-llm-router/internal/config"
+	"github.com/bbockelm/htc-llm-router/internal/fairshare"
+	"github.com/bbockelm/htc-llm-router/internal/fleet"
+	"github.com/bbockelm/htc-llm-router/internal/metrics"
+	"github.com/bbockelm/htc-llm-router/internal/perf"
+	"github.com/bbockelm/htc-llm-router/internal/pool"
+	"github.com/bbockelm/htc-llm-router/internal/sched"
+	"github.com/bbockelm/htc-llm-router/internal/store"
+	"github.com/bbockelm/htc-llm-router/internal/tunnel"
+)
+
+const (
+	saveEvery    = 30 * time.Second
+	shutdownTime = 20 * time.Second
+)
+
+// Router is a running router.
+type Router struct {
+	// API, Admin and Workers are the addresses being listened on. Workers is
+	// empty without a direct listener.
+	API, Admin, Workers string
+	// URL is where clients reach the API.
+	URL string
+
+	srv  *api.Server
+	stop context.CancelFunc
+	done chan struct{}
+	err  error
+}
+
+// Start runs a router until ctx ends or Stop is called.
+func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Router, err error) {
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
+		return nil, err
+	}
+	// stopping begins the shutdown. ctx carries the worker connections and ends
+	// later, when the requests on them have finished.
+	stopping, stop := context.WithCancel(outer)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(outer))
+	var closers []func()
+	cleanup := func() {
+		stop()
+		cancel()
+		for i := len(closers) - 1; i >= 0; i-- {
+			closers[i]()
+		}
+	}
+	defer func() {
+		if err != nil {
+			cleanup()
+		}
+	}()
+
+	var keys []string
+	if cfg.API.KeyFile != "" {
+		if keys, err = api.LoadKeys(cfg.API.KeyFile); err != nil {
+			return nil, err
+		}
+	} else {
+		log.Warn("api.key_file is not set: anyone who can connect can use any user name")
+	}
+	token := ""
+	if f := cfg.Workers.CCB.WorkerTokenFile; f != "" {
+		raw, err := os.ReadFile(f) //nolint:gosec // the operator names the file
+		if err != nil {
+			return nil, err
+		}
+		token = strings.TrimSpace(string(raw))
+	}
+
+	st, err := store.Open(ctx, filepath.Join(cfg.StateDir, "router.db"))
+	if err != nil {
+		return nil, err
+	}
+	closers = append(closers, func() { _ = st.Close() })
+
+	book := perf.NewBook(cfg.Models, cfg.Hardware)
+	ps, err := st.Profiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	book.Load(ps)
+	fs := cfg.Fairshare
+	ledgers := fairshare.Ledgers{}
+	for _, m := range cfg.Models {
+		ledgers[m.Name] = fairshare.New(fs.HalfLife.D(), fs.DefaultWeight, fs.Weights)
+	}
+	us, err := st.Usage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ledgers.Restore(us)
+
+	var (
+		p       pool.Pool
+		hc      *pool.HTCondor
+		brokers = cfg.Workers.CCB.Brokers
+	)
+	if cfg.Pool == "htcondor" || len(brokers) > 0 {
+		hc = pool.NewHTCondor(cfg.Instance, cfg.HTCondor, cfg.HTC())
+		p = hc
+	}
+	if cfg.Pool == "local" {
+		l := pool.NewLocal(filepath.Join(cfg.StateDir, "workers"), log)
+		closers = append(closers, l.Close)
+		p = l
+	}
+
+	var ccb *tunnel.CCBListener
+	endpoints := func() tunnel.Endpoints {
+		e := tunnel.Endpoints{Direct: cfg.Workers.Advertise}
+		if ccb != nil {
+			e.CCB = ccb.Contacts()
+			e.CCBToken = token
+		}
+		return e
+	}
+	met := metrics.New()
+	fl, err := fleet.New(ctx, cfg, p, st, book, met, log, endpoints)
+	if err != nil {
+		return nil, err
+	}
+	sc := sched.New(cfg.Models, cfg.Queue, book, ledgers, fl.Outlook, sched.Events{
+		Preempted:   func(m string) { met.Preemptions.WithLabelValues(m).Inc() },
+		Throttled:   func(m string, c sched.Class) { met.Throttled.WithLabelValues(m, c.String()).Inc() },
+		Quarantined: fl.Quarantine,
+	})
+	ts, err := tunnel.NewServer(filepath.Join(cfg.StateDir, "worker-key.pem"), log, fl.Authorize, fl.Handle)
+	if err != nil {
+		return nil, err
+	}
+	fl.SetScheduler(sc, ts.Pin())
+	met.Registry.MustRegister(&fleet.Collector{Fleet: fl, Sched: sc, Book: book, Models: cfg.Models, Users: *cfg.API.UserMetrics})
+
+	srv := &api.Server{Config: cfg, Sched: sc, Book: book, Members: fl.Members, Metrics: met, Log: log, Keys: keys, Started: time.Now()}
+	admin := http.NewServeMux()
+	admin.Handle("GET /metrics", promhttp.HandlerFor(met.Registry, promhttp.HandlerOpts{}))
+	admin.HandleFunc("GET /status", srv.Status)
+
+	r := &Router{srv: srv, stop: stop, done: make(chan struct{})}
+	failed := make(chan error, 8)
+	var waits []func()
+	background := func(f func() error) {
+		done := make(chan struct{})
+		waits = append(waits, func() { <-done })
+		go func() {
+			defer close(done)
+			if err := f(); err != nil && ctx.Err() == nil {
+				failed <- err
+			}
+		}()
+	}
+
+	var lc net.ListenConfig
+	listen := func(addr string) (net.Listener, error) {
+		l, err := lc.Listen(ctx, "tcp", addr)
+		if err == nil {
+			closers = append(closers, func() { _ = l.Close() })
+		}
+		return l, err
+	}
+	apiL, err := listen(cfg.API.Listen)
+	if err != nil {
+		return nil, err
+	}
+	adminL, err := listen(cfg.API.MetricsListen)
+	if err != nil {
+		return nil, err
+	}
+	r.API, r.Admin = apiL.Addr().String(), adminL.Addr().String()
+	if cfg.Workers.Listen != "" {
+		l, err := listen(cfg.Workers.Listen)
+		if err != nil {
+			return nil, err
+		}
+		r.Workers = l.Addr().String()
+		background(func() error { return ts.Serve(ctx, l) })
+	}
+	if len(brokers) > 0 {
+		sec, err := hc.BrokerSecurity()
+		if err != nil {
+			return nil, err
+		}
+		ccb = ts.ListenCCB(ctx, brokers, "htc-llm-router "+cfg.Instance, sec)
+		background(func() error { return ccb.Run(ctx) })
+		// Jobs need the address, and a changed one makes old jobs useless, so
+		// find out what it is before looking at the queue.
+		for deadline := time.Now().Add(30 * time.Second); len(ccb.Contacts()) == 0 && time.Now().Before(deadline) && stopping.Err() == nil; {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if c := ccb.Contacts(); len(c) > 0 {
+			log.Info("registered with a connection broker", "contacts", c)
+		} else {
+			log.Error("no connection broker answers yet; still trying", "brokers", brokers)
+		}
+	}
+
+	save := func(ctx context.Context) {
+		if err := errors.Join(st.SaveProfiles(ctx, book.TakeDirty()), st.SaveUsage(ctx, ledgers.Snapshot(time.Now()))); err != nil {
+			log.Error("cannot save state", "err", err)
+		}
+	}
+	background(func() error {
+		t := time.NewTicker(saveEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-t.C:
+				save(ctx)
+			}
+		}
+	})
+	background(func() error { fl.Run(ctx); return nil })
+
+	// Requests may take as long as they like; only the headers are hurried.
+	apiS := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
+	adminS := &http.Server{Handler: admin, ReadHeaderTimeout: 15 * time.Second}
+	go func() {
+		var err error
+		if cfg.API.TLSCert != "" {
+			err = apiS.ServeTLS(apiL, cfg.API.TLSCert, cfg.API.TLSKey)
+		} else {
+			err = apiS.Serve(apiL)
+		}
+		if !errors.Is(err, http.ErrServerClosed) {
+			failed <- fmt.Errorf("api: %w", err)
+		}
+	}()
+	go func() {
+		if err := adminS.Serve(adminL); !errors.Is(err, http.ErrServerClosed) {
+			failed <- fmt.Errorf("metrics: %w", err)
+		}
+	}()
+	r.URL = cfg.API.URL
+	if r.URL == "" {
+		r.URL = apiURL(r.API, cfg.API.TLSCert != "", cfg.HTC())
+	}
+	log.Info("router running", "instance", cfg.Instance, "api", r.API, "metrics", r.Admin, "workers", r.Workers, "models", len(cfg.Models))
+
+	go func() { //nolint:gosec // shutting down outlives the context that asks for it
+		defer close(r.done)
+		select {
+		case <-stopping.Done():
+		case r.err = <-failed:
+		}
+		log.Info("stopping")
+		sctx, scancel := context.WithTimeout(context.Background(), shutdownTime)
+		defer scancel()
+		if apiS.Shutdown(sctx) != nil {
+			_ = apiS.Close()
+		}
+		_ = adminS.Close()
+		cancel()
+		for _, w := range waits {
+			w()
+		}
+		save(context.Background())
+		cleanup()
+	}()
+	return r, nil
+}
+
+// Publish adds the router's state to its collector ad.
+func (r *Router) Publish(ad *classad.ClassAd) { r.srv.Publish(ad, r.URL) }
+
+// apiURL is the API's address as a client elsewhere would write it.
+func apiURL(listen string, tls bool, h *hconfig.Config) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host, _ = os.Hostname()
+		if h != nil {
+			if v, ok := h.Get("FULL_HOSTNAME"); ok && v != "" {
+				host = v
+			}
+		}
+	}
+	scheme := "http"
+	if tls {
+		scheme = "https"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port) + "/v1"
+}
+
+// Wait returns when the router has stopped, with the reason if it failed.
+func (r *Router) Wait() error {
+	<-r.done
+	return r.err
+}
+
+// Stop ends the router and waits for it.
+func (r *Router) Stop() error {
+	r.stop()
+	return r.Wait()
+}
