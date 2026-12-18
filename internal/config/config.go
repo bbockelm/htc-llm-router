@@ -222,6 +222,9 @@ type Deployment struct {
 	Engine Engine      `knob:"ENGINE_*"`
 	// Expect is used until a benchmark has been made.
 	Expect Expect `knob:"EXPECT_*"`
+	// MaxRuntime is how long a job may run, as the pool enforces it. A worker
+	// is replaced and drained before then. Zero is no limit.
+	MaxRuntime Duration `knob:"MAX_RUNTIME"`
 }
 
 // Engine is the inference server a worker starts.
@@ -467,6 +470,9 @@ func (c *Config) validate() error {
 			}
 			if d.Slots < 1 || d.MaxWorkers < 1 {
 				bad("%s: SLOTS and MAX_WORKERS must be at least 1", where)
+			}
+			if d.MaxRuntime != 0 && d.MaxRuntime.D() < 30*time.Minute {
+				bad("%s_MAX_RUNTIME: at least 30 minutes, or 0 for no limit", where)
 			}
 			if c.Workers.Binaries[d.Platform] == "" {
 				bad("%s_PLATFORM: LLM_ROUTER_WORKER_BINARIES has no entry for %s", where, d.Platform)

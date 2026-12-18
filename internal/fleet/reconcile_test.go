@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/metrics"
@@ -36,7 +37,10 @@ func (p *removals) Remove(_ context.Context, ids []string, _ string) error {
 	return nil
 }
 
-func TestReconcileRemovesJobsOnce(t *testing.T) {
+// newTestFleet builds a fleet with one model, m, and one deployment, d, whose
+// knobs extra may add to.
+func newTestFleet(t *testing.T, extra string) (*Fleet, *removals) {
+	t.Helper()
 	dir := t.TempDir()
 	self, err := os.Executable()
 	if err != nil {
@@ -54,7 +58,8 @@ LLM_ROUTER_MODELS = m
 LLM_MODEL_m_DEPLOYMENTS = d
 LLM_DEPLOYMENT_m_d_PLATFORM = %s
 LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = /bin/true
-`, dir, platform, self, platform)
+%s
+`, dir, platform, self, platform, extra)
 	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -66,13 +71,18 @@ LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = /bin/true
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = st.Close() }()
+	t.Cleanup(func() { _ = st.Close() })
 	p := &removals{}
 	f, err := New(t.Context(), cfg, p, st, perf.NewBook(cfg.Models, cfg.Hardware), metrics.New(),
 		slog.New(slog.NewTextHandler(io.Discard, nil)), func() tunnel.Endpoints { return tunnel.Endpoints{} })
 	if err != nil {
 		t.Fatal(err)
 	}
+	return f, p
+}
+
+func TestReconcileRemovesJobsOnce(t *testing.T) {
+	f, p := newTestFleet(t, "")
 	f.reconcile(t.Context(), []pool.Job{
 		{ID: "1.0", WorkerID: "gone", State: pool.Running},
 		{ID: "2.0", WorkerID: "gone", State: pool.Done, ExitCode: 1},
@@ -81,5 +91,34 @@ LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = /bin/true
 	slices.Sort(p.removed)
 	if !slices.Equal(p.removed, []string{"1.0", "2.0"}) {
 		t.Errorf("removed %v, want 1.0 and 2.0", p.removed)
+	}
+}
+
+// TestRuntimeLimit: with a one-hour limit, a ten-minute startup and the
+// ten-minute drain, a worker stops counting at 40 minutes and drains at 50.
+func TestRuntimeLimit(t *testing.T) {
+	f, _ := newTestFleet(t, "LLM_DEPLOYMENT_m_d_MAX_RUNTIME = 3600\nLLM_DEPLOYMENT_m_d_EXPECT_STARTUP = 600")
+	m := f.cfg.Model("m")
+	now := time.Now()
+	for _, c := range []struct {
+		ran              time.Duration
+		expiring, drains bool
+	}{
+		{35 * time.Minute, false, false},
+		{45 * time.Minute, true, false},
+		{55 * time.Minute, true, true},
+	} {
+		w := &member{Worker: store.Worker{ID: "w", Model: "m", Deployment: "d"}, ready: true}
+		f.workers = map[string]*member{"w": w}
+		f.mu.Lock()
+		f.expire(w, m.Deployment("d"), pool.Job{ID: "1.0", WorkerID: "w", State: pool.Running, StartedAt: now.Add(-c.ran)}, now)
+		counted := f.supply(m, now)[0].ready
+		f.mu.Unlock()
+		if w.expiring != c.expiring || !w.drainBy.IsZero() != c.drains {
+			t.Errorf("after %v: expiring %v, draining %v; want %v, %v", c.ran, w.expiring, !w.drainBy.IsZero(), c.expiring, c.drains)
+		}
+		if want := map[bool]int{false: 1, true: 0}[c.expiring]; counted != want {
+			t.Errorf("after %v: %d ready in the supply, want %d", c.ran, counted, want)
+		}
 	}
 }
