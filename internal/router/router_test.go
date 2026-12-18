@@ -580,3 +580,60 @@ func TestHeadersFromAProxy(t *testing.T) {
 		read(t, resp)
 	}
 }
+
+// TestWorkerLeavesADrainingMachine: when the slot's ad says the machine is
+// draining, the worker gets no new requests, a replacement starts, the running
+// request finishes, and the worker leaves without counting as a failure.
+func TestWorkerLeavesADrainingMachine(t *testing.T) {
+	e := start(t, opts{minWorkers: 1, maxWorkers: 1, slots: 2, decode: 40})
+	e.waitWorkers(1)
+	var st struct {
+		Workers []struct {
+			ID, State string
+			InService bool `json:"in_service"`
+		}
+	}
+	workers := func() map[string]string {
+		if err := json.Unmarshal([]byte(e.get(e.Admin, "/status")), &st); err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]string{}
+		for _, w := range st.Workers {
+			m[w.ID] = w.State
+		}
+		return m
+	}
+	var first string
+	for id := range workers() {
+		first = id
+	}
+
+	resp := e.post("/v1/chat/completions", "alice", "", chat("tell me a long story", 400, true))
+	got := make(chan streamed, 1)
+	go func() { got <- readStream(t, resp.Body, nil) }()
+	e.eventually("request running", func() bool { return strings.Contains(e.get(e.Admin, "/status"), `"inflight": 1`) })
+
+	ad := "MyType = \"Machine\"\nActivity = \"Retiring\"\nDraining = true\nDrainReason = \"test\"\nRetirementTimeRemaining = 3600\n"
+	if err := os.WriteFile(filepath.Join(e.cfg.StateDir, "workers", first, ".update.ad"), []byte(ad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.eventually("the worker drains and a replacement is submitted", func() bool {
+		w := workers()
+		return len(w) == 2 && w[first] == "draining"
+	})
+	s := <-got
+	if s.text != words(400) || !s.done || strings.Count(s.ids, " ") != 1 {
+		t.Errorf("the running request did not finish on its worker: %+v", s)
+	}
+	e.eventually("the worker is gone and its replacement in service", func() bool {
+		w := workers()
+		_, there := w[first]
+		return !there && len(w) == 1 && e.metric(`htc_llm_workers{deployment="fake",model="test-model",state="in_service"}`) == 1
+	})
+	m := e.get(e.Admin, "/metrics")
+	for _, name := range []string{"htc_llm_worker_failures_total", "htc_llm_workers_lost_total"} {
+		if strings.Contains(m, name+"{") {
+			t.Errorf("%s:\n%s", name, m)
+		}
+	}
+}

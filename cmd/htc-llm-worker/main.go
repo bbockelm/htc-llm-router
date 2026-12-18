@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/bbockelm/htc-llm-router/internal/tunnel"
@@ -32,11 +33,16 @@ func main() {
 		log.Error("cannot start", "err", err)
 		os.Exit(2)
 	}
-	// SIGTERM is how HTCondor says the machine is wanted back.
+	// SIGTERM is how HTCondor evicts the job.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	err = worker.Run(ctx, worker.Options{Bootstrap: b, MachineAd: os.Getenv("_CONDOR_MACHINE_AD"),
-		Version: version, Log: log, EngineOutput: os.Stdout})
+	machineAd := os.Getenv("_CONDOR_MACHINE_AD")
+	scratch := os.Getenv("_CONDOR_SCRATCH_DIR")
+	if scratch == "" && machineAd != "" {
+		scratch = filepath.Dir(machineAd)
+	}
+	err = worker.Run(ctx, worker.Options{Bootstrap: b, MachineAd: machineAd, JobAd: os.Getenv("_CONDOR_JOB_AD"),
+		SlotAd: worker.SlotAdFile(scratch), Version: version, Log: log, EngineOutput: os.Stdout})
 	if err != nil {
 		log.Error("worker stopped", "err", err)
 		stop()

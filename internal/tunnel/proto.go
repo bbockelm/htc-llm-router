@@ -54,6 +54,9 @@ type Bootstrap struct {
 	StartupTimeout time.Duration `json:"startup_timeout"`
 	OrphanTimeout  time.Duration `json:"orphan_timeout"`
 	Grace          time.Duration `json:"grace"`
+	// DrainLimit bounds how long a worker whose machine is reclaiming its slot
+	// lets requests finish.
+	DrainLimit time.Duration `json:"drain_limit,omitempty"`
 	// Hardware overrides what the worker detects.
 	Hardware     string `json:"hardware,omitempty"`
 	ReliableAttr string `json:"reliable_attr,omitempty"`
@@ -99,8 +102,12 @@ const (
 // Status is one line of the stream at WatchPath.
 type Status struct {
 	State State `json:"state"`
-	// Detail explains a failure, with the end of the engine's log.
+	// Detail explains a failure, with the end of the engine's log, or says
+	// why the worker is draining.
 	Detail string `json:"detail,omitempty"`
+	// Exiting, with Draining, means the worker ends its job once its requests
+	// are done, and HTCondor does not run the job again.
+	Exiting bool `json:"exiting,omitempty"`
 }
 
 const (

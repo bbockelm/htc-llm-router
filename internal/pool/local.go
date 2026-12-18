@@ -53,6 +53,8 @@ func (l *Local) Submit(_ context.Context, s Spec) (string, error) {
 	defer func() { _ = out.Close() }()
 	cmd := exec.Command(s.Binary, "-bootstrap", bootstrapName) //nolint:gosec // configured by the operator
 	cmd.Dir, cmd.Stdout, cmd.Stderr = dir, out, out
+	// As under HTCondor, which also leaves the slot's ad there.
+	cmd.Env = append(os.Environ(), "_CONDOR_SCRATCH_DIR="+dir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		return "", err
