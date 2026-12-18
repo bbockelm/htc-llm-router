@@ -156,6 +156,7 @@ shares.
 | `ENGINE_KV_CACHE_TOKENS` | context length × slots | Size of the prefix cache the router imitates |
 | `EXPECT_PREFILL_TPS`, `EXPECT_DECODE_TPS` | 500, 50 | Speeds assumed until the first benchmark |
 | `EXPECT_STARTUP` | 600 | seconds. Startup assumed until the first worker is ready |
+| `MAX_RUNTIME` | 0 | seconds. How long the pool lets a job run. Ahead of it, by the startup time and 10 minutes, a worker stops counting toward capacity, so a replacement may start; 10 minutes ahead, it drains. 0 is no limit |
 
 [examples/htc-llm-router.conf](../examples/htc-llm-router.conf) has two
 deployments of one model, one of them shared.

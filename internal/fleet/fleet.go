@@ -77,6 +77,9 @@ type member struct {
 	// measured is the start of the run whose startup time has been recorded.
 	measured time.Time
 	removing bool
+	// expiring workers are near their job's runtime limit and no longer count
+	// toward capacity, so that a replacement starts in time.
+	expiring bool
 }
 
 type depState struct {
@@ -152,7 +155,7 @@ func (f *Fleet) supply(m *config.Model, now time.Time) []supply {
 	for _, d := range m.Deployments {
 		s := supply{name: d.Name, max: d.MaxWorkers, speed: f.book.DeploymentSpeed(m.Name, d.Name)}
 		for _, w := range f.workers {
-			if w.Model != m.Name || w.Deployment != d.Name || w.removing {
+			if w.Model != m.Name || w.Deployment != d.Name || w.removing || w.expiring {
 				continue
 			}
 			if w.ready {
@@ -533,6 +536,9 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 			w.removing = true
 			remove["no longer needed"] = append(remove["no longer needed"], j.ID)
 		}
+		if m != nil && !w.removing {
+			f.expire(w, m.Deployment(w.Deployment), j, now)
+		}
 	}
 	for _, id := range forget {
 		delete(f.workers, id)
@@ -556,6 +562,27 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 			f.met.PoolErrors.WithLabelValues("remove").Inc()
 			f.log.Error("cannot remove jobs", "jobs", ids, "err", err)
 		}
+	}
+}
+
+// expire replaces a worker before its job reaches the deployment's runtime
+// limit: first a replacement may start, then the worker drains. The caller
+// holds the lock.
+func (f *Fleet) expire(w *member, d *config.Deployment, j pool.Job, now time.Time) {
+	if d == nil || d.MaxRuntime == 0 || !w.ready || !w.drainBy.IsZero() || j.StartedAt.IsZero() {
+		return
+	}
+	end := j.StartedAt.Add(d.MaxRuntime.D())
+	startup := time.Duration(f.book.ForDeployment(w.Model, w.Deployment).StartupSeconds * float64(time.Second))
+	log := f.log.With("worker", w.ID, "job", j.ID, "model", w.Model, "limit", end.Format(time.RFC3339))
+	if !w.expiring && now.After(end.Add(-startup-drainLimit)) {
+		w.expiring = true
+		log.Info("worker is near its runtime limit; a replacement may start")
+		f.Kick()
+	}
+	if now.After(end.Add(-drainLimit)) {
+		log.Info("retiring a worker before its runtime limit")
+		f.retire(w, now, max(0, end.Sub(now)-time.Minute))
 	}
 }
 
