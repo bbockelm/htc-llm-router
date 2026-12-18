@@ -129,7 +129,7 @@ condor_status -any -constraint 'MyType == "LLMRouter"' -af Name LLMRouterURL LLM
 | `LLM_MODEL_<tag>_CONTEXT_LENGTH` | 8192 | Tokens per request |
 | `LLM_MODEL_<tag>_MIN_WORKERS`, `_MAX_WORKERS` | 0, 1 | |
 | `LLM_MODEL_<tag>_REFERENCE_HARDWARE` | the first benchmarked | Hardware whose speed prices the model |
-| `LLM_MODEL_<tag>_DEPLOYMENTS` | | list of deployment tags |
+| `LLM_MODEL_<tag>_DEPLOYMENTS` | | list of deployment tags, most preferred first. New workers go to the first that can take one; surplus workers of the last go first |
 
 ## Deployments
 

@@ -267,7 +267,8 @@ Every 10 s, or at once for a model with no worker:
   `MAX_WORKERS` allows. Deployments are tried in the order configured. One whose
   job has been idle for 10 minutes is passed over for the next.
 - **Shrink** by one worker when the load has fit without it for 15 minutes. It
-  finishes its requests first.
+  finishes its requests first. A job still waiting for a machine goes first,
+  then a worker of the deployment configured last.
 
 **Slowing down** starts when a model cannot grow: it is at `MAX_WORKERS`, or no
 deployment can get a machine. A request is then refused if *its user's* predicted
