@@ -736,21 +736,26 @@ func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sche
 		}
 		return
 	}
-	// Give up what helps least: an idle job, then the worker with the least to
-	// do, the least reliable one and the slowest one.
+	// Give up what helps least: an idle job, then a worker of the deployment
+	// listed last. Among a deployment's workers, give up the one with the least
+	// to do, then the least reliable one, then the slowest one. A worker goes
+	// only if the load fits without it.
 	var victim *member
 	if total > m.MinWorkers {
 		if surplus(f.cfg.Scaling, d, capacity, 0) && (len(ready) > 0 || d.interactiveCount+d.batchCount == 0) {
 			for _, w := range f.workers {
-				if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle {
+				if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle &&
+					(victim == nil || rank(m, w) > rank(m, victim)) {
 					victim = w
-					break
 				}
 			}
 		}
 		if victim == nil {
 			sort.Slice(ready, func(i, j int) bool {
 				a, b := ready[i], ready[j]
+				if ra, rb := rank(m, f.workers[a.ID]), rank(m, f.workers[b.ID]); ra != rb {
+					return ra > rb
+				}
 				if a.Inflight != b.Inflight {
 					return a.Inflight < b.Inflight
 				}
@@ -759,8 +764,11 @@ func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sche
 				}
 				return a.Speed < b.Speed
 			})
-			if len(ready) > 0 && surplus(f.cfg.Scaling, d, capacity, ready[0].Speed) {
-				victim = f.workers[ready[0].ID]
+			for _, s := range ready {
+				if w := f.workers[s.ID]; w != nil && surplus(f.cfg.Scaling, d, capacity, s.Speed) {
+					victim = w
+					break
+				}
 			}
 		}
 	}
@@ -779,6 +787,19 @@ func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sche
 	delete(f.surplus, m.Name)
 	f.log.Info("giving up a worker", "worker", victim.ID, "model", m.Name)
 	f.retire(victim, now, drainLimit)
+}
+
+// rank is the place of a worker's deployment in the model's list, the first
+// being preferred. A worker of a deployment no longer listed ranks last.
+func rank(m *config.Model, w *member) int {
+	if w != nil {
+		for i, d := range m.Deployments {
+			if d.Name == w.Deployment {
+				return i
+			}
+		}
+	}
+	return len(m.Deployments)
 }
 
 // retire removes a worker once its requests are done. The caller holds the lock.

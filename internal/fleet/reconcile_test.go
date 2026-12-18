@@ -17,6 +17,7 @@ import (
 	"github.com/bbockelm/htc-llm-router/internal/metrics"
 	"github.com/bbockelm/htc-llm-router/internal/perf"
 	"github.com/bbockelm/htc-llm-router/internal/pool"
+	"github.com/bbockelm/htc-llm-router/internal/sched"
 	"github.com/bbockelm/htc-llm-router/internal/store"
 	"github.com/bbockelm/htc-llm-router/internal/tunnel"
 )
@@ -119,6 +120,49 @@ func TestRuntimeLimit(t *testing.T) {
 		}
 		if want := map[bool]int{false: 1, true: 0}[c.expiring]; counted != want {
 			t.Errorf("after %v: %d ready in the supply, want %d", c.ran, counted, want)
+		}
+	}
+}
+
+// TestShrinkByDeploymentOrder: with deployment d listed before e, the worker
+// of e is given up, though it is faster and busy. When the load needs e's
+// worker, d's goes instead.
+func TestShrinkByDeploymentOrder(t *testing.T) {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	f, _ := newTestFleet(t, fmt.Sprintf(`LLM_MODEL_m_DEPLOYMENTS = d e
+LLM_MODEL_m_MIN_WORKERS = 1
+LLM_MODEL_m_MAX_WORKERS = 2
+LLM_DEPLOYMENT_m_e_PLATFORM = %s
+LLM_DEPLOYMENT_m_e_ENGINE_COMMAND = /bin/true`, platform))
+	m := f.cfg.Model("m")
+	const slow, fast = 0.2, 0.9
+	for _, c := range []struct {
+		name string
+		d    demand
+		want string
+	}{
+		{"idle", demand{inflight: 1}, "e"},
+		{"the fast worker is needed", demand{interactiveRate: 0.5 * f.cfg.Scaling.TargetUtilization, inflight: 1}, "d"},
+	} {
+		wd := &member{Worker: store.Worker{ID: "wd", Model: "m", Deployment: "d"}, ready: true}
+		we := &member{Worker: store.Worker{ID: "we", Model: "m", Deployment: "e"}, ready: true}
+		f.workers = map[string]*member{"wd": wd, "we": we}
+		ready := []sched.WorkerStat{
+			{ID: "wd", Speed: slow, Reliable: true},
+			{ID: "we", Speed: fast, Reliable: true, Inflight: 1},
+		}
+		deps := []supply{{name: "d", ready: 1, speed: slow}, {name: "e", ready: 1, speed: fast}}
+		now := time.Now()
+		f.shrink(m, c.d, slow+fast, slices.Clone(ready), deps, now)
+		f.shrink(m, c.d, slow+fast, slices.Clone(ready), deps, now.Add(f.cfg.Scaling.IdleTimeout.D()))
+		var gone []string
+		for _, w := range []*member{wd, we} {
+			if !w.drainBy.IsZero() {
+				gone = append(gone, w.Deployment)
+			}
+		}
+		if !slices.Equal(gone, []string{c.want}) {
+			t.Errorf("%s: gave up workers of %v, want %s", c.name, gone, c.want)
 		}
 	}
 }
