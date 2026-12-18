@@ -1,0 +1,133 @@
+:root {
+	color-scheme: light;
+	--page: #f9f9f9;
+	--surface: #ffffff;
+	--text: #191919;
+	--text-2: #666666;
+	--grid: #e7e7e7;
+	--axis: #c2c2c2;
+	--border: rgba(11, 11, 11, 0.10);
+	--series: #257de0;
+	--series-wash: rgba(37, 125, 224, 0.10);
+	--track: #cce3fd;
+	--hover: rgba(11, 11, 11, 0.04);
+	--critical: #dc3c3d;
+	--warning: #fbb315;
+	--good: #0aac23;
+	font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+	:root {
+		color-scheme: dark;
+		--page: #0b0b0b;
+		--surface: #191919;
+		--text: #efefef;
+		--text-2: #9c9c9c;
+		--grid: #303030;
+		--axis: #474747;
+		--border: rgba(255, 255, 255, 0.10);
+		--series: #338ced;
+		--series-wash: rgba(51, 140, 237, 0.12);
+		--track: #0f4a96;
+		--hover: rgba(255, 255, 255, 0.05);
+	}
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); }
+header, main { max-width: 1600px; margin: 0 auto; padding: 0 20px; }
+header { padding-top: 16px; }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 12px; }
+h2 { font-size: 16px; font-weight: 600; margin: 24px 0 8px; }
+h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.muted { color: var(--text-2); }
+p.note { color: var(--text-2); margin: 4px 0 8px; max-width: 80ch; }
+
+.filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0; }
+.filters label { color: var(--text-2); display: flex; gap: 6px; align-items: center; }
+select, input[type=search] {
+	font: inherit; color: var(--text); background: var(--surface);
+	border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
+}
+input[type=search] { min-width: 16em; }
+.error { color: var(--critical); }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 12px 0; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.tile .label { color: var(--text-2); }
+.tile .value { font-size: 28px; font-weight: 600; }
+
+nav[role=tablist] { display: flex; gap: 4px; border-bottom: 1px solid var(--border); margin-top: 8px; }
+nav button {
+	font: inherit; color: var(--text-2); background: none; border: 0; border-bottom: 2px solid transparent;
+	padding: 8px 12px; cursor: pointer;
+}
+nav button[aria-selected=true] { color: var(--text); border-bottom-color: var(--text); font-weight: 600; }
+nav button:hover { background: var(--hover); }
+
+main.loading .panel { opacity: 0.6; }
+.panel[hidden] { display: none; }
+
+.table-wrap { overflow-x: auto; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 6px 10px; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--grid); }
+tbody tr:last-child td { border-bottom: 0; }
+tbody tr:hover { background: var(--hover); }
+th { font-weight: 600; color: var(--text-2); position: sticky; top: 0; background: var(--surface); }
+th.num, td.num { text-align: right; }
+th button {
+	font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: inherit;
+}
+th button::after { content: " \2195"; opacity: 0.35; }
+th[aria-sort=ascending] button::after { content: " \2191"; opacity: 1; }
+th[aria-sort=descending] button::after { content: " \2193"; opacity: 1; }
+td.empty { color: var(--text-2); text-align: center; padding: 16px; }
+.count { color: var(--text-2); margin: 4px 0 0; }
+
+.meter { display: inline-flex; align-items: center; gap: 8px; }
+.meter .track { display: block; width: 80px; height: 8px; border-radius: 4px; background: var(--track); overflow: hidden; }
+.meter .fill { display: block; height: 100%; border-radius: 4px; background: var(--series); }
+
+.status { display: inline-flex; align-items: center; gap: 6px; }
+.status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--axis); }
+.status.good::before { background: var(--good); }
+.status.warning::before { background: var(--warning); }
+.status.critical::before { background: var(--critical); }
+
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 520px), 1fr)); gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
+.card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.charts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 8px; }
+@media (max-width: 700px) { .charts { grid-template-columns: 1fr; } }
+.chart { position: relative; }
+.chart .title { color: var(--text-2); font-size: 12px; }
+.chart .now { font-weight: 600; }
+.chart svg { display: block; width: 100%; height: 110px; overflow: visible; }
+.chart svg:focus { outline: 2px solid var(--series); outline-offset: 2px; }
+.chart text { fill: var(--text-2); font-size: 10px; font-variant-numeric: tabular-nums; }
+.chart .grid { stroke: var(--grid); stroke-width: 1; }
+.chart .axis { stroke: var(--axis); stroke-width: 1; }
+.chart .line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .area { fill: var(--series-wash); stroke: none; }
+.chart .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+.chart .cross { stroke: var(--text-2); stroke-width: 1; }
+.tooltip {
+	position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border);
+	border-radius: 6px; padding: 4px 8px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); white-space: nowrap; z-index: 2;
+}
+.tooltip strong { display: block; }
+.tooltip span { color: var(--text-2); font-size: 12px; }
+
+details.how { margin-top: 8px; color: var(--text-2); }
+details.how summary { cursor: pointer; }
+details.how ul { margin: 6px 0; padding-left: 0; list-style: none; }
+details.how li { display: flex; gap: 8px; align-items: center; margin: 4px 0; }
+.swatch { display: inline-block; width: 18px; height: 10px; flex: none; }
+.swatch.line { border-top: 2px solid var(--series); height: 0; }
+.swatch.area { background: var(--series-wash); border-top: 2px solid var(--series); }
+.swatch.gap { border-top: 2px dotted var(--axis); height: 0; }
+.swatch.cross { border-left: 1px solid var(--text-2); width: 1px; height: 12px; margin: 0 8px; }
+details.numbers { margin-top: 8px; }
+details.numbers summary { cursor: pointer; color: var(--text-2); }
+details.numbers .table-wrap { max-height: 300px; overflow-y: auto; margin-top: 6px; }
+.meter .fill-sample { width: 40%; }

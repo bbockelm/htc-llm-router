@@ -30,7 +30,7 @@ Types:
 | `LLM_ROUTER_POOL` | `htcondor` | `local` runs workers as processes on this machine, for development |
 | `LLM_ROUTER_API_LISTEN` | `127.0.0.1:8080` | Client API |
 | `LLM_ROUTER_API_URL` | `http://<host>:<port>/v1` from `API_LISTEN`, with `FULL_HOSTNAME` for a wildcard address | Where clients reach the API, for the collector ad |
-| `LLM_ROUTER_METRICS_LISTEN` | `127.0.0.1:9090` | `/metrics` and `/status` |
+| `LLM_ROUTER_METRICS_LISTEN` | `127.0.0.1:9090` | `/metrics`, `/status` and the [stats page](stats-page.md). Keep it private: the page names users |
 | `LLM_ROUTER_API_TLS_CERT`, `_API_TLS_KEY` | | path. Serve the client API over TLS |
 | `LLM_ROUTER_API_KEY_FILE` | | path. Bearer keys the front end presents, one per line. Without it anyone who can connect can use any user name |
 | `LLM_ROUTER_USER_HEADERS` | `X-HTC-User` | list. Headers naming the user, tried in order. A header naming two users is refused |

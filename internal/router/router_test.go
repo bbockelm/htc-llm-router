@@ -418,6 +418,31 @@ func TestColdStartAndEveryAPI(t *testing.T) {
 	if st := e.get(e.Admin, "/status"); !strings.Contains(st, `"user": "alice"`) || !strings.Contains(st, `"hardware": "Test GPU"`) {
 		t.Errorf("status: %s", st)
 	}
+	// The stats page reads the same state.
+	var page struct {
+		Workers []struct {
+			Status     string   `json:"status"`
+			PrefillTPS *float64 `json:"prefill_tps"`
+		} `json:"workers"`
+		Usage struct {
+			Rows []struct {
+				User       string  `json:"user"`
+				GPUSeconds float64 `json:"gpu_seconds"`
+			} `json:"rows"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(e.get(e.Admin, "/ui/api/stats?window=day")), &page); err != nil {
+		t.Fatal(err)
+	}
+	alice := 0.0
+	for _, u := range page.Usage.Rows {
+		if u.User == "alice" {
+			alice = u.GPUSeconds
+		}
+	}
+	if len(page.Workers) == 0 || page.Workers[0].Status != "In service" || page.Workers[0].PrefillTPS == nil || alice <= 0 {
+		t.Errorf("stats page: %+v", page)
+	}
 	if v := e.metric(`htc_llm_tokens_total{class="interactive",kind="output",model="test-model"}`); v != 5+20+20+3+3 {
 		t.Errorf("output tokens counted: %v", v)
 	}

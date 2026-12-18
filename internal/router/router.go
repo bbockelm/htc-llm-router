@@ -25,6 +25,7 @@ import (
 	"github.com/bbockelm/htc-llm-router/internal/perf"
 	"github.com/bbockelm/htc-llm-router/internal/pool"
 	"github.com/bbockelm/htc-llm-router/internal/sched"
+	"github.com/bbockelm/htc-llm-router/internal/stats"
 	"github.com/bbockelm/htc-llm-router/internal/store"
 	"github.com/bbockelm/htc-llm-router/internal/tunnel"
 )
@@ -156,6 +157,9 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 	admin := http.NewServeMux()
 	admin.Handle("GET /metrics", promhttp.HandlerFor(met.Registry, promhttp.HandlerOpts{}))
 	admin.HandleFunc("GET /status", srv.Status)
+	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook,
+		Metrics: met, Store: st, Log: log, Started: srv.Started}
+	ui.Register(admin)
 
 	r := &Router{srv: srv, stop: stop, done: make(chan struct{})}
 	failed := make(chan error, 8)
@@ -233,6 +237,7 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 		}
 	})
 	background(func() error { fl.Run(ctx); return nil })
+	background(func() error { ui.Run(ctx); return nil })
 
 	// Requests may take as long as they like; only the headers are hurried.
 	apiS := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}

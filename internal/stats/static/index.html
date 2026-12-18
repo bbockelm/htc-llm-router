@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM router</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header>
+	<h1>LLM router</h1>
+	<div class="filters">
+		<label>Time range
+			<select id="window">
+				<option value="hour">Last hour</option>
+				<option value="day">Last day</option>
+				<option value="week">Last week</option>
+			</select>
+		</label>
+		<span id="updated" class="muted"></span>
+		<span id="error" class="error" role="alert"></span>
+	</div>
+	<div class="tiles" id="tiles"></div>
+	<nav role="tablist">
+		<button role="tab" id="tab-models" aria-controls="models" aria-selected="true">Models</button>
+		<button role="tab" id="tab-workers" aria-controls="workers" aria-selected="false">Workers</button>
+		<button role="tab" id="tab-usage" aria-controls="usage" aria-selected="false">Usage</button>
+	</nav>
+</header>
+<main id="main">
+	<section class="panel" id="models" role="tabpanel" aria-labelledby="tab-models">
+		<h2>Models</h2>
+		<p class="note" id="models-since"></p>
+		<div class="filters"><input type="search" id="models-filter" placeholder="Filter models" aria-label="Filter models"></div>
+		<div id="models-table"></div>
+		<details class="how">
+			<summary>How to read</summary>
+			<ul>
+				<li>Demand and capacity are in GPUs of the model's reference hardware: the work arriving, and what the workers in service can do.</li>
+				<li>First token: time from a worker taking a streamed request to its first output.</li>
+				<li>Queue wait: time from a request's arrival to a worker taking it.</li>
+				<li>Startup: time from a worker's job starting to the worker being ready.</li>
+				<li>Times are estimates within ranges; p50 is the median, p90 the time 90% of requests beat.</li>
+			</ul>
+		</details>
+		<h2>Deployments</h2>
+		<div class="filters"><input type="search" id="deps-filter" placeholder="Filter deployments" aria-label="Filter deployments"></div>
+		<div id="deps-table"></div>
+		<h2>Over time</h2>
+		<div class="cards" id="charts"></div>
+	</section>
+	<section class="panel" id="workers" role="tabpanel" aria-labelledby="tab-workers" hidden>
+		<h2>Workers</h2>
+		<div class="filters">
+			<input type="search" id="workers-filter" placeholder="Filter workers" aria-label="Filter workers">
+			<label>Model <select id="workers-model"></select></label>
+			<label>Status <select id="workers-status"></select></label>
+		</div>
+		<div id="workers-table"></div>
+		<details class="how">
+			<summary>How to read</summary>
+			<ul>
+				<li>Prompt speed: prompt tokens read per second, measured when the worker started.</li>
+				<li>Output speed: tokens written per second by one request alone, and by all requests together with every slot busy.</li>
+				<li>Speed vs expected: the worker's speed on real requests compared with the usual speed of its hardware. 100% is as expected.</li>
+			</ul>
+		</details>
+	</section>
+	<section class="panel" id="usage" role="tabpanel" aria-labelledby="tab-usage" hidden>
+		<h2>Usage</h2>
+		<p class="note" id="usage-since"></p>
+		<div class="filters">
+			<input type="search" id="usage-filter" placeholder="Filter users" aria-label="Filter users">
+			<label>Model <select id="usage-model"></select></label>
+		</div>
+		<div id="usage-table"></div>
+		<details class="how">
+			<summary>How to read</summary>
+			<ul>
+				<li>GPU time is time on the model's reference GPU. A request costs the same on any GPU.</li>
+				<li><span class="meter"><span class="track"><span class="fill fill-sample"></span></span></span>Share: the user's part of the model's GPU time in the time range.</li>
+				<li id="usage-how-recent">Recent use: average GPUs in use, counting older use less. Users with less recent use for their weight go first.</li>
+				<li>Received vs fair share: GPU time received since the router started, compared with an equal split by weight among the users with requests at each moment. 100% is a fair share.</li>
+			</ul>
+		</details>
+	</section>
+</main>
+</body>
+</html>

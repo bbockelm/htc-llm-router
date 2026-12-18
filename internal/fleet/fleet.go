@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -80,6 +81,9 @@ type member struct {
 	// expiring workers are near their job's runtime limit and no longer count
 	// toward capacity, so that a replacement starts in time.
 	expiring bool
+	// bench is this worker's own benchmark, if it had one.
+	bench   result
+	benchAt time.Time
 }
 
 type depState struct {
@@ -355,6 +359,9 @@ func (f *Fleet) commission(ctx context.Context, log *slog.Logger, w *member, c *
 	}
 
 	f.mu.Lock()
+	if err == nil {
+		w.bench, w.benchAt = res, time.Now()
+	}
 	if w.status != tunnel.Ready || w.removing || ctx.Err() != nil {
 		f.mu.Unlock()
 		return
@@ -850,6 +857,27 @@ type Member struct {
 	Via         string    `json:"via,omitempty"`
 	InService   bool      `json:"in_service"`
 	SubmittedAt time.Time `json:"submitted_at"`
+	// ReadySince is when the worker went into service.
+	ReadySince time.Time `json:"in_service_since,omitzero"`
+	// The worker's own benchmark: prompt tokens per second, and output tokens
+	// per second of one request at each concurrency measured.
+	PrefillTPS    float64         `json:"benchmark_prefill_tps,omitempty"`
+	DecodeTPS     map[int]float64 `json:"benchmark_decode_tps_per_request,omitempty"`
+	BenchmarkedAt time.Time       `json:"benchmarked_at,omitzero"`
+}
+
+// Phase groups a worker by where it is in its life: idle (the job waits for a
+// machine), starting, in_service or removing.
+func (m Member) Phase() string {
+	switch {
+	case m.State == "removing":
+		return "removing"
+	case m.InService:
+		return "in_service"
+	case m.JobState == string(pool.Idle) && m.State == "waiting":
+		return "idle"
+	}
+	return "starting"
 }
 
 // Members lists every worker job.
@@ -859,7 +887,11 @@ func (f *Fleet) Members() []Member {
 	out := make([]Member, 0, len(f.workers))
 	for _, w := range f.workers {
 		v := Member{ID: w.ID, Job: w.JobID, Model: w.Model, Deployment: w.Deployment, JobState: string(w.job.State),
-			State: "waiting", Machine: w.job.Machine, InService: w.ready, SubmittedAt: w.SubmittedAt}
+			State: "waiting", Machine: w.job.Machine, InService: w.ready, SubmittedAt: w.SubmittedAt,
+			PrefillTPS: w.bench.prefill, DecodeTPS: maps.Clone(w.bench.decode), BenchmarkedAt: w.benchAt}
+		if w.ready {
+			v.ReadySince = w.readyAt
+		}
 		if w.conn != nil {
 			v.State, v.Machine, v.Hardware, v.Via = string(w.status), w.conn.Hello.Machine, w.conn.Hello.Hardware, w.conn.Via
 		}
