@@ -50,6 +50,10 @@ DROP TABLE usage;
 CREATE TABLE usage (
 	model TEXT NOT NULL, user TEXT NOT NULL, usage REAL NOT NULL, at INTEGER NOT NULL, total REAL NOT NULL,
 	PRIMARY KEY (model, user)
+);`, `
+CREATE TABLE usage_history (
+	model TEXT NOT NULL, user TEXT NOT NULL, at INTEGER NOT NULL, total REAL NOT NULL,
+	PRIMARY KEY (model, user, at)
 );`,
 }
 
@@ -282,4 +286,75 @@ func (s *Store) Workers(ctx context.Context) ([]Worker, error) {
 		return nil
 	})
 	return out, err
+}
+
+// UsageKey names one user of one model.
+type UsageKey struct{ Model, User string }
+
+// recording is a record with no user, kept so that the history shows when
+// recording began even if nobody had used anything then.
+var recording = UsageKey{}
+
+// RecordUsage adds the users' total GPU-seconds to the usage history, for those
+// whose total differs from the last one recorded. Records are kept that tell
+// the totals at any time in the last keep.
+func (s *Store) RecordUsage(ctx context.Context, es []fairshare.Entry, now time.Time, keep time.Duration) error {
+	last, err := s.usageAt(ctx, now)
+	if err != nil {
+		return err
+	}
+	if _, ok := last[recording]; !ok {
+		es = append(es, fairshare.Entry{})
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		for _, e := range es {
+			if v, ok := last[UsageKey{e.Model, e.User}]; ok && v == e.Total {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO usage_history VALUES (?,?,?,?)`,
+				e.Model, e.User, now.UnixMilli(), e.Total); err != nil {
+				return err
+			}
+		}
+		// The latest record before the cutoff is the total at the cutoff.
+		_, err := tx.ExecContext(ctx, `DELETE FROM usage_history AS h WHERE at < (
+			SELECT max(at) FROM usage_history WHERE model = h.model AND user = h.user AND at <= ?)`, now.Add(-keep).UnixMilli())
+		return err
+	})
+}
+
+// UsageAt returns each user's total GPU-seconds as last recorded at or before t.
+func (s *Store) UsageAt(ctx context.Context, t time.Time) (map[UsageKey]float64, error) {
+	out, err := s.usageAt(ctx, t)
+	delete(out, recording)
+	return out, err
+}
+
+func (s *Store) usageAt(ctx context.Context, t time.Time) (map[UsageKey]float64, error) {
+	out := map[UsageKey]float64{}
+	rows, err := s.db.QueryContext(ctx, `SELECT model, user, total FROM usage_history AS h WHERE at = (
+		SELECT max(at) FROM usage_history WHERE model = h.model AND user = h.user AND at <= ?)`, t.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var k UsageKey
+		var v float64
+		if err := rows.Scan(&k.Model, &k.User, &v); err != nil {
+			return nil, err
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+// UsageSince returns when the usage history begins, or the zero time if
+// nothing has been recorded.
+func (s *Store) UsageSince(ctx context.Context) (time.Time, error) {
+	var at sql.NullInt64
+	if err := s.db.QueryRowContext(ctx, `SELECT min(at) FROM usage_history`).Scan(&at); err != nil || !at.Valid {
+		return time.Time{}, err
+	}
+	return time.UnixMilli(at.Int64), nil
 }

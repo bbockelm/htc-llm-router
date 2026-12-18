@@ -86,3 +86,52 @@ func TestUpgrade(t *testing.T) {
 		t.Errorf("%v %v", us, err)
 	}
 }
+
+func TestUsageHistory(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "router.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if at, err := s.UsageSince(ctx); err != nil || !at.IsZero() {
+		t.Fatalf("empty history begins at %v, %v", at, err)
+	}
+	t0 := time.UnixMilli(1765900000000)
+	day := 24 * time.Hour
+	// Nobody had used anything then.
+	if err := s.RecordUsage(ctx, nil, t0.Add(-time.Hour), 7*day); err != nil {
+		t.Fatal(err)
+	}
+	record := func(at time.Time, a, b float64) {
+		t.Helper()
+		es := []fairshare.Entry{{Model: "m", User: "a", Total: a}, {Model: "m", User: "b", Total: b}}
+		if err := s.RecordUsage(ctx, es, at, 7*day); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(t0, 1, 10)
+	record(t0.Add(time.Hour), 2, 10) // b unchanged
+	record(t0.Add(8*day), 3, 10)     // a's first record is no longer needed
+
+	for _, c := range []struct {
+		at   time.Time
+		want map[UsageKey]float64
+	}{
+		{t0.Add(30 * time.Minute), map[UsageKey]float64{{"m", "b"}: 10}},
+		{t0.Add(time.Hour), map[UsageKey]float64{{"m", "a"}: 2, {"m", "b"}: 10}},
+		{t0.Add(day), map[UsageKey]float64{{"m", "a"}: 2, {"m", "b"}: 10}},
+		{t0.Add(8 * day), map[UsageKey]float64{{"m", "a"}: 3, {"m", "b"}: 10}},
+	} {
+		got, err := s.UsageAt(ctx, c.at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("at %v: %v, want %v", c.at.Sub(t0), got, c.want)
+		}
+	}
+	if at, err := s.UsageSince(ctx); err != nil || !at.Equal(t0.Add(-time.Hour)) {
+		t.Errorf("history begins at %v, want %v (%v)", at, t0, err)
+	}
+}

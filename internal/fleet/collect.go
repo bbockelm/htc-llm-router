@@ -132,16 +132,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 		}
 	}
 	for _, w := range c.Fleet.Members() {
-		state := "starting"
-		switch {
-		case w.State == "removing":
-			state = "removing"
-		case w.InService:
-			state = "in_service"
-		case w.JobState == "idle" && w.State == "waiting":
-			state = "idle"
-		}
-		groups[group{w.Model, w.Deployment, state}]++
+		groups[group{w.Model, w.Deployment, w.Phase()}]++
 	}
 	for g, n := range groups {
 		gauge(descWorkers, float64(n), g.model, g.deployment, g.state)

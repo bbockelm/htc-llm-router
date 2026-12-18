@@ -29,6 +29,8 @@ curl localhost:8080/v1/models
 curl localhost:9090/status
 ```
 
+The stats page is at <http://localhost:9090/>; see [docs/stats-page.md](docs/stats-page.md).
+
 ## Run it
 
 1. `make`, and install `bin/htc-llm-router` and the `bin/htc-llm-worker-*` files.
