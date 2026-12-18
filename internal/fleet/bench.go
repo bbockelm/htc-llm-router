@@ -43,21 +43,26 @@ func benchmark(ctx context.Context, rt http.RoundTripper, m *config.Model, slots
 		return result{}, errNoBenchmark
 	}
 	res := result{decode: map[int]float64{}}
-	// The first request pays for lazy initialization.
-	if _, err := b.once(ctx, 16, 1); err != nil {
-		return res, fmt.Errorf("engine does not answer: %w", err)
-	}
 	words := min(2000, m.ContextLength/4)
 	if !full {
 		words = min(words, 500)
 	}
+	// The first requests pay for lazy initialization, such as GPU kernels
+	// compiled on first use, so an untimed request runs a prompt as long as
+	// the timed one and generates a few tokens: the first token comes from
+	// the prompt pass, and only the ones after it run the decode step.
 	// A word is a token or more, depending on the vocabulary: shorten the
 	// prompt until the engine takes it.
-	r, err := b.once(ctx, words, 1)
+	const warmTokens = 8
+	_, err := b.once(ctx, words, warmTokens)
 	for errors.Is(err, errRejected) && words > 16 {
 		words /= 2
-		r, err = b.once(ctx, words, 1)
+		_, err = b.once(ctx, words, warmTokens)
 	}
+	if err != nil {
+		return res, fmt.Errorf("engine does not answer: %w", err)
+	}
+	r, err := b.once(ctx, words, 1)
 	if err != nil {
 		return res, err
 	}
