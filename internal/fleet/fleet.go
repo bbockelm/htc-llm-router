@@ -226,25 +226,7 @@ func (f *Fleet) Handle(ctx context.Context, c *tunnel.Conn) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var starting sync.WaitGroup
-	err := f.watch(ctx, c, func(s tunnel.Status) {
-		f.mu.Lock()
-		old := w.status
-		w.status = s.State
-		f.mu.Unlock()
-		if old == s.State {
-			return
-		}
-		log.Info("worker state", "state", s.State)
-		switch s.State {
-		case tunnel.Ready:
-			starting.Go(func() { f.commission(ctx, log, w, c) })
-		case tunnel.Draining:
-			f.sched.Drain(id)
-		case tunnel.Failed:
-			log.Error("worker failed", "detail", s.Detail)
-			f.failed(w, c.Hello.Machine, "startup")
-		}
-	})
+	err := f.watch(ctx, c, func(s tunnel.Status) { f.observe(ctx, log, w, c, &starting, s) })
 	cancel()
 	_ = c.Close()
 	starting.Wait()
@@ -293,6 +275,48 @@ func (f *Fleet) watch(ctx context.Context, c *tunnel.Conn, on func(tunnel.Status
 		silence.Reset(4 * tunnel.WatchInterval)
 		on(s)
 	}
+}
+
+// observe acts on a worker's status.
+func (f *Fleet) observe(ctx context.Context, log *slog.Logger, w *member, c *tunnel.Conn, starting *sync.WaitGroup, s tunnel.Status) {
+	f.mu.Lock()
+	old := w.status
+	w.status = s.State
+	f.mu.Unlock()
+	if old == s.State {
+		return
+	}
+	log.Info("worker state", "state", s.State)
+	switch s.State {
+	case tunnel.Ready:
+		starting.Go(func() { f.commission(ctx, log, w, c) })
+	case tunnel.Draining:
+		f.sched.Drain(w.ID)
+		if s.Exiting {
+			f.leaving(log, w, s.Detail)
+		}
+	case tunnel.Failed:
+		log.Error("worker failed", "detail", s.Detail)
+		f.failed(w, c.Hello.Machine, "startup")
+	}
+}
+
+// leaving handles a worker that ends its job once its requests are done,
+// because its machine is taking the slot back: like a worker near its runtime
+// limit, it stops counting toward capacity, so that a replacement may start,
+// and its job is removed once it is idle, if it has not ended by then.
+func (f *Fleet) leaving(log *slog.Logger, w *member, reason string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if w.removing {
+		return
+	}
+	log.Info("worker is leaving its machine; a replacement may start", "reason", reason)
+	w.expiring = true
+	if w.drainBy.IsZero() {
+		f.retire(w, time.Now(), drainLimit)
+	}
+	f.Kick()
 }
 
 // commission benchmarks a ready worker and puts it into service.
@@ -679,7 +703,7 @@ func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deploymen
 		Model: m.Name, Deployment: d.Name, ModelPath: d.ModelPath, ContextLength: m.ContextLength, Slots: d.Slots,
 		Command: d.Engine.Command, Env: d.Engine.Env, HealthPath: d.Engine.Health,
 		StartupTimeout: f.cfg.Scaling.StartupTimeout.D(), OrphanTimeout: f.cfg.Workers.OrphanTimeout.D(),
-		Grace: f.cfg.Workers.Grace.D(), Hardware: d.Hardware, ReliableAttr: f.cfg.Workers.ReliableAttr,
+		Grace: f.cfg.Workers.Grace.D(), DrainLimit: drainLimit, Hardware: d.Hardware, ReliableAttr: f.cfg.Workers.ReliableAttr,
 	})
 	if err != nil {
 		return err

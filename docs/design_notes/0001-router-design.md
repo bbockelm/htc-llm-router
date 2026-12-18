@@ -188,7 +188,8 @@ configuration would remove that. Detection:
 
 | | Noticed after |
 |---|---|
-| Job evicted: the worker gets SIGTERM and reports `draining` | at once; running requests get up to `LLM_ROUTER_WORKER_GRACE` |
+| Slot retiring (`condor_drain`, defrag, vacate): the slot's `.update.ad` says so, and the worker reports `draining`, is replaced, and ends its job | within about 6 s; running requests get up to 10 min, within the retirement time |
+| Job evicted: the worker gets SIGTERM and reports `draining` | at once; running requests get up to `LLM_ROUTER_WORKER_GRACE`, within the vacate time |
 | Connection closed | at once |
 | Power or network lost | about 20 s (HTTP/2 ping, and a status line every 5 s) |
 

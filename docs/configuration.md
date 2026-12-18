@@ -83,11 +83,33 @@ condor_status -any -constraint 'MyType == "LLMRouter"' -af Name LLMRouterURL LLM
 | `LLM_ROUTER_WORKER_CCB_TOKEN_FILE` | | path. IDTOKEN with READ authorization, given to workers for the broker |
 | `LLM_ROUTER_WORKER_BINARIES` | | words. `platform=path` for each GOOS/GOARCH, e.g. `linux/arm64=/usr/libexec/htc-llm-router/htc-llm-worker-linux-arm64` |
 | `LLM_ROUTER_WORKER_ORPHAN_TIMEOUT` | 600 | seconds. How long a worker lives without the router |
-| `LLM_ROUTER_WORKER_GRACE` | 50 | seconds. How long an evicted worker lets requests finish |
+| `LLM_ROUTER_WORKER_GRACE` | 50 | seconds. How long an evicted worker lets requests finish, at most the job's vacate time less 15 s |
 | `LLM_ROUTER_RELIABLE_ATTR` | `LLMReliable` | Machine attribute that marks a machine that stays |
 | `LLM_ROUTER_SCHEDD_NAME` | | Schedd to submit to. Empty means the local one |
 | `LLM_ROUTER_SCHEDD_ADDRESS` | | Sinful string of the schedd, skipping the collector |
 | `COLLECTOR_HOST` | | Where a named schedd is looked up |
+
+### Machines that take their slot back
+
+The startd keeps the slot's ad in the job's directory as `.update.ad`, in the
+`htcondor` directory beside the scratch directory when `STARTER_NESTED_SCRATCH`
+is true (the default since HTCondor 25.4), and rewrites it about a second after
+the slot's state or activity changes and every `UPDATE_INTERVAL` otherwise. A
+worker reads it every 5 s. When it says `Activity == "Retiring"` or `Draining ==
+True`, as after `condor_drain`, `condor_defrag`, `condor_vacate`, a `PREEMPT`
+expression or preemption by another claim, the worker reports `draining`. The
+router then sends it no more requests, stops counting it toward capacity and
+submits a replacement if the model needs one. The worker lets running requests finish for up to 10
+minutes, and no longer than the slot's `RetirementTimeRemaining` less the vacate
+time and 15 s, then ends its job with exit code 0. The router removes the job
+once it has no request running, if it is still there. Neither counts as a
+failure of the machine or the deployment.
+
+An evicted worker, one sent SIGTERM, reports `draining` and lets requests finish
+for `LLM_ROUTER_WORKER_GRACE`, at most the vacate time less 15 s. HTCondor runs
+its job again, and the router keeps counting it. The vacate time is the smaller
+of the slot's `MachineMaxVacateTime` and the job's `JobMaxVacateTime`, of those
+that are plain numbers in `$_CONDOR_MACHINE_AD` and `$_CONDOR_JOB_AD`.
 
 ## Fairshare and queues
 

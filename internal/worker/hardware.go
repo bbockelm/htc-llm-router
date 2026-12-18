@@ -14,10 +14,17 @@ type machineAd map[string]string
 // readMachineAd reads the file HTCondor leaves in the job's scratch directory.
 // Attribute names are case-insensitive, so they are kept in lower case.
 func readMachineAd(file string) machineAd {
+	ad, _ := readAd(file)
+	return ad
+}
+
+// readAd reads an ad in the long form of condor_status -l, and reports whether
+// the file could be opened.
+func readAd(file string) (machineAd, bool) {
 	ad := machineAd{}
 	f, err := os.Open(file) //nolint:gosec // named by HTCondor
 	if err != nil {
-		return ad
+		return ad, false
 	}
 	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
@@ -32,7 +39,7 @@ func readMachineAd(file string) machineAd {
 		}
 		ad[strings.ToLower(strings.TrimSpace(k))] = v
 	}
-	return ad
+	return ad, true
 }
 
 // hardware names the kind of machine this is. Machines with the same name are

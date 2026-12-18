@@ -22,15 +22,22 @@ import (
 	"github.com/bbockelm/htc-llm-router/internal/tunnel"
 )
 
-// removals is a pool that records what is removed.
+// removals is a pool that records what is submitted and removed.
 type removals struct {
-	mu      sync.Mutex
-	removed []string
+	mu        sync.Mutex
+	submitted []string
+	removed   []string
 }
 
-func (p *removals) Submit(context.Context, pool.Spec) (string, error) { return "", nil }
-func (p *removals) List(context.Context) ([]pool.Job, error)          { return nil, nil }
-func (p *removals) Log(context.Context, string) (string, error)       { return "", nil }
+func (p *removals) Submit(context.Context, pool.Spec) (string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	id := fmt.Sprintf("%d.0", 100+len(p.submitted))
+	p.submitted = append(p.submitted, id)
+	return id, nil
+}
+func (p *removals) List(context.Context) ([]pool.Job, error)    { return nil, nil }
+func (p *removals) Log(context.Context, string) (string, error) { return "", nil }
 func (p *removals) Remove(_ context.Context, ids []string, _ string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -75,7 +82,7 @@ LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = /bin/true
 	t.Cleanup(func() { _ = st.Close() })
 	p := &removals{}
 	f, err := New(t.Context(), cfg, p, st, perf.NewBook(cfg.Models, cfg.Hardware), metrics.New(),
-		slog.New(slog.NewTextHandler(io.Discard, nil)), func() tunnel.Endpoints { return tunnel.Endpoints{} })
+		slog.New(slog.NewTextHandler(io.Discard, nil)), func() tunnel.Endpoints { return tunnel.Endpoints{Direct: []string{"localhost:7443"}} })
 	if err != nil {
 		t.Fatal(err)
 	}

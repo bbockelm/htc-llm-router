@@ -23,8 +23,13 @@ type Options struct {
 	Bootstrap *tunnel.Bootstrap
 	// MachineAd is the path in $_CONDOR_MACHINE_AD.
 	MachineAd string
-	Version   string
-	Log       *slog.Logger
+	// JobAd is the path in $_CONDOR_JOB_AD.
+	JobAd string
+	// SlotAd is where the startd keeps the slot's current ad, from
+	// SlotAdFile. The worker leaves when it says the slot is being reclaimed.
+	SlotAd  string
+	Version string
+	Log     *slog.Logger
 	// EngineOutput receives what the engine prints.
 	EngineOutput io.Writer
 }
@@ -53,12 +58,19 @@ type agent struct {
 
 	mu      sync.Mutex
 	status  tunnel.Status
+	gen     uint64        // counts changes of status
 	changed chan struct{} // closed and replaced when status changes
+	sent    uint64        // the last gen written to the router
 }
 
-// Run serves one engine until ctx ends, the engine fails, or the router has been
-// gone for too long. When ctx ends it lets running requests finish for the
-// bootstrap's grace period.
+// Run serves one engine until ctx ends, the slot is being reclaimed, the engine
+// fails, or the router has been gone for too long.
+//
+// When ctx ends, which is how HTCondor's SIGTERM arrives, the worker drains: it
+// lets running requests finish for the bootstrap's grace period, at most until
+// HTCondor's vacate time is over, and HTCondor runs the job again elsewhere.
+// When the slot is being reclaimed it drains for up to the bootstrap's drain
+// limit, at most until the slot's retirement is over, and then ends its job.
 func Run(ctx context.Context, o Options) error {
 	b := o.Bootstrap
 	ad := readMachineAd(o.MachineAd)
@@ -73,7 +85,32 @@ func Run(ctx context.Context, o Options) error {
 		status:  tunnel.Status{State: tunnel.Starting},
 		changed: make(chan struct{}),
 	}
-	o.Log.Info("worker starting", "worker", b.WorkerID, "machine", a.hello.Machine, "hardware", hw, "model", b.Model)
+	o.Log.Info("worker starting", "worker", b.WorkerID, "machine", a.hello.Machine, "hardware", hw, "model", b.Model, "slot_ad", o.SlotAd)
+
+	dep := newDeparture()
+	vacate, hasVacate := vacateTime(ad, readMachineAd(o.JobAd))
+	grace := b.Grace
+	if hasVacate {
+		grace = max(0, min(grace, vacate-stopMargin))
+	}
+	stopTerm := context.AfterFunc(ctx, func() { dep.leave("evicted", false, time.Now().Add(grace)) })
+	defer stopTerm()
+	if o.SlotAd != "" {
+		limit := b.DrainLimit
+		if limit <= 0 {
+			limit = defaultDrainLimit
+		}
+		watchCtx, stopWatch := context.WithCancel(context.Background())
+		defer stopWatch()
+		go watchSlot(watchCtx, o.SlotAd, slotPoll, func(reason string, remaining time.Duration) {
+			if remaining >= 0 {
+				// HTCondor sends SIGTERM when the retirement left is the
+				// vacate time.
+				limit = max(0, min(limit, remaining-vacate-stopMargin))
+			}
+			dep.leave(reason, true, time.Now().Add(limit))
+		})
+	}
 
 	// The connection outlives ctx, so that requests can finish.
 	connCtx, hangUp := context.WithCancelCause(context.Background())
@@ -94,46 +131,68 @@ func Run(ctx context.Context, o Options) error {
 	startCtx, cancel := context.WithTimeoutCause(ctx, b.StartupTimeout, errors.New("startup timeout"))
 	defer cancel()
 	stop := context.AfterFunc(connCtx, cancel)
+	stopLeaving := afterClose(dep.gone, cancel)
 	err = e.waitReady(startCtx)
 	stop()
+	stopLeaving()
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil
 		}
-		return a.fail(err, e.log.String())
+		if _, exiting := dep.why(); !exiting {
+			return a.fail(err, e.log.String())
+		}
+	} else {
+		h := e.proxy()
+		a.proxy.Store(&h)
+		a.set(tunnel.Status{State: tunnel.Ready})
+		o.Log.Info("engine ready")
 	}
-	h := e.proxy()
-	a.proxy.Store(&h)
-	a.set(tunnel.Status{State: tunnel.Ready})
-	o.Log.Info("engine ready")
 
 	select {
 	case <-e.done:
 		return a.fail(e.exit(), e.log.String())
 	case <-connCtx.Done():
 		return context.Cause(connCtx)
-	case <-ctx.Done():
+	case <-dep.gone:
 	}
-	a.set(tunnel.Status{State: tunnel.Draining})
-	o.Log.Info("told to leave", "inflight", a.inflight.Load())
-	a.drain(b.Grace)
+	reason, exiting := dep.why()
+	gen := a.set(tunnel.Status{State: tunnel.Draining, Detail: reason, Exiting: exiting})
+	o.Log.Info("leaving", "reason", reason, "inflight", a.inflight.Load(), "by", dep.by().Format(time.RFC3339))
+	a.drain(dep, exiting, gen)
 	return nil
 }
 
-// drain waits until no request is running.
-func (a *agent) drain(grace time.Duration) {
-	// The router may have sent one just before it heard; give that time to
-	// arrive.
+// afterClose calls f when ch is closed, unless the returned stop is called
+// first.
+func afterClose(ch <-chan struct{}, f func()) (stop func()) {
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ch:
+			f()
+		case <-done:
+		}
+	}()
+	return func() { close(done) }
+}
+
+// drain waits until no request is running, and, for a worker that ends its
+// job, until the router has been told, or until the departure's deadline.
+func (a *agent) drain(dep *departure, exiting bool, gen uint64) {
+	// The router may have sent a request just before it heard; give that time
+	// to arrive.
 	const settle = 500 * time.Millisecond
-	deadline := time.Now().Add(grace)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
 	quiet := time.Now()
-	for now := quiet; now.Before(deadline); now = time.Now() {
-		if a.inflight.Load() > 0 {
+	for now := quiet; now.Before(dep.by()); now = time.Now() {
+		if a.inflight.Load() > 0 || (exiting && !a.told(gen)) {
 			quiet = now
 		} else if now.Sub(quiet) > settle {
 			return
 		}
-		time.Sleep(50 * time.Millisecond)
+		<-tick.C
 	}
 }
 
@@ -144,18 +203,36 @@ func (a *agent) fail(err error, log string) error {
 	return err
 }
 
-func (a *agent) set(s tunnel.Status) {
+// set changes the status and returns its generation.
+func (a *agent) set(s tunnel.Status) uint64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.status = s
+	a.gen++
 	close(a.changed)
 	a.changed = make(chan struct{})
+	return a.gen
 }
 
-func (a *agent) get() (tunnel.Status, <-chan struct{}) {
+func (a *agent) get() (tunnel.Status, uint64, <-chan struct{}) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.status, a.changed
+	return a.status, a.gen, a.changed
+}
+
+// wrote records that the status of generation gen has been sent.
+func (a *agent) wrote(gen uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sent = max(a.sent, gen)
+}
+
+// told reports whether the status of generation gen, or a later one, has been
+// sent to the router.
+func (a *agent) told(gen uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sent >= gen
 }
 
 // ErrUnreachable means the worker never connected to the router.
@@ -218,10 +295,11 @@ func (a *agent) watch(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 	rc := http.NewResponseController(w)
 	for {
-		s, changed := a.get()
+		s, gen, changed := a.get()
 		if enc.Encode(s) != nil || rc.Flush() != nil {
 			return
 		}
+		a.wrote(gen)
 		select {
 		case <-r.Context().Done():
 			return
