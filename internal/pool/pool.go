@@ -36,6 +36,8 @@ type Job struct {
 	Reason string
 	// ExitCode is a finished job's exit code.
 	ExitCode int
+	// Removed is whether the job is already on its way out of the queue.
+	Removed bool
 }
 
 // Spec describes a worker to start.

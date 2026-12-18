@@ -477,7 +477,7 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 		case f.workers[j.WorkerID] != nil:
 		case j.State != pool.Done:
 			remove["not known to the router"] = append(remove["not known to the router"], j.ID)
-		default:
+		case !j.Removed:
 			remove["finished"] = append(remove["finished"], j.ID)
 		}
 	}
@@ -489,7 +489,7 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 			if w.conn == nil || w.removing {
 				forget = append(forget, id)
 			}
-			if ok && w.connected {
+			if ok && w.connected && !j.Removed {
 				remove["finished"] = append(remove["finished"], j.ID)
 			}
 			if !w.connected && !w.removing {

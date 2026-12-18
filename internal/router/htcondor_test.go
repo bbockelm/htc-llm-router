@@ -123,6 +123,7 @@ LLM_DEPLOYMENT_test_fake_ENGINE_COMMAND = /bin/sh -c 'grep -q really {{.ModelPat
 	}
 	t.Run("unreachable", func(t *testing.T) { testUnreachable(t, text) })
 	t.Run("broken worker", func(t *testing.T) { testBrokenWorker(t, text) })
+	t.Run("failing engine", func(t *testing.T) { testFailingEngine(t, text) })
 }
 
 // testPool is a personal HTCondor pool with one partitionable, reliable slot.
@@ -259,6 +260,36 @@ func testBrokenWorker(t *testing.T, text string) {
 	}
 	e.eventually("finished job removed", func() bool {
 		out, err := exec.Command("condor_q", "-allusers", "-constraint", `HTCLLMInstance == "broken" && JobStatus == 4`, "-af", "ExitCode").CombinedOutput()
+		return err == nil && strings.TrimSpace(string(out)) == ""
+	})
+}
+
+// testFailingEngine runs a worker whose engine exits. The router reports what
+// the engine wrote and removes the job.
+func testFailingEngine(t *testing.T, text string) {
+	file := filepath.Join(t.TempDir(), "condor_config")
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(config.Options{File: file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Models[0].Deployments[0].Engine.Command = config.Args{"/bin/sh", "-c", "echo no libraries >&2; exit 127"}
+	cfg.Instance = "failing"
+	cfg.Models[0].MinWorkers = 1
+	var logged syncBuffer
+	r, err := Start(t.Context(), cfg, slog.New(slog.NewTextHandler(&logged, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{Router: r, t: t, cfg: cfg}
+	defer func() { _ = e.Stop() }()
+	e.eventually("engine failure reported", func() bool {
+		return strings.Contains(logged.String(), "no libraries")
+	})
+	e.eventually("job gone", func() bool {
+		out, err := exec.Command("condor_q", "-allusers", "-constraint", `HTCLLMInstance == "failing" && JobStatus != 1 && JobStatus != 2`, "-af", "ClusterId").CombinedOutput()
 		return err == nil && strings.TrimSpace(string(out)) == ""
 	})
 }

@@ -156,6 +156,7 @@ func (h *HTCondor) List(ctx context.Context) ([]Job, error) {
 			}
 		default:
 			j.State = Done
+			j.Removed = st == 3
 		}
 		host, ok := ad.EvaluateAttrString("RemoteHost")
 		if !ok {
