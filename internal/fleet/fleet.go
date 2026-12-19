@@ -880,6 +880,8 @@ type Member struct {
 	Via         string    `json:"via,omitempty"`
 	InService   bool      `json:"in_service"`
 	SubmittedAt time.Time `json:"submitted_at"`
+	// JobStartedAt is the start of the job's current run.
+	JobStartedAt time.Time `json:"job_started_at,omitzero"`
 	// ReadySince is when the worker went into service.
 	ReadySince time.Time `json:"in_service_since,omitzero"`
 	// The worker's own benchmark: prompt tokens per second, and output tokens
@@ -910,7 +912,7 @@ func (f *Fleet) Members() []Member {
 	out := make([]Member, 0, len(f.workers))
 	for _, w := range f.workers {
 		v := Member{ID: w.ID, Job: w.JobID, Model: w.Model, Deployment: w.Deployment, JobState: string(w.job.State),
-			State: "waiting", Machine: w.job.Machine, InService: w.ready, SubmittedAt: w.SubmittedAt,
+			State: "waiting", Machine: w.job.Machine, InService: w.ready, SubmittedAt: w.SubmittedAt, JobStartedAt: w.job.StartedAt,
 			PrefillTPS: w.bench.prefill, DecodeTPS: maps.Clone(w.bench.decode), BenchmarkedAt: w.benchAt}
 		if w.ready {
 			v.ReadySince = w.readyAt

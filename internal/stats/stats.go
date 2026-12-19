@@ -1,5 +1,6 @@
 // Package stats serves a web page with the router's performance and usage, for
-// operators. It belongs on the admin listener: it names users.
+// operators, and a public page with what anyone may see. Both belong on the
+// admin listener; only the public one's prefix may be published.
 package stats
 
 import (
@@ -64,6 +65,11 @@ type Server struct {
 
 	mu           sync.Mutex
 	fine, coarse ring
+
+	// The public status, and the clock that dates it; nil is time.Now.
+	pubMu sync.Mutex
+	pub   publicCache
+	clock func() time.Time
 }
 
 // Register adds the page, its files and its data to an admin mux.

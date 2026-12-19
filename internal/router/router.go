@@ -161,6 +161,7 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook,
 		Metrics: met, Store: st, Log: log, Started: srv.Started}
 	ui.Register(admin)
+	ui.RegisterPublic(admin)
 
 	r := &Router{srv: srv, stop: stop, done: make(chan struct{})}
 	failed := make(chan error, 8)

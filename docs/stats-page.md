@@ -4,7 +4,8 @@ The admin listener (`LLM_ROUTER_METRICS_LISTEN`, default `127.0.0.1:9090`)
 serves a page with the router's performance and usage at `/ui/`; `/` redirects
 there. The page names users by the identity the front end sends, usually an
 email address. It has no login: keep the admin listener private and reach it
-through a tunnel.
+through a tunnel. A page with no user data, for anyone, is at `/public/`; see
+[public-status.md](public-status.md).
 
 ## Opening it
 

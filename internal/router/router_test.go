@@ -443,6 +443,14 @@ func TestColdStartAndEveryAPI(t *testing.T) {
 	if len(page.Workers) == 0 || page.Workers[0].Status != "In service" || page.Workers[0].PrefillTPS == nil || alice <= 0 {
 		t.Errorf("stats page: %+v", page)
 	}
+	// So does the public page, without naming anyone.
+	if pub := e.get(e.Admin, "/public/api/status"); !strings.Contains(pub, `"name":"test-model"`) || !strings.Contains(pub, `"state":"ready"`) ||
+		!strings.Contains(pub, `"Test GPU"`) || strings.Contains(pub, "alice") {
+		t.Errorf("public status: %s", pub)
+	}
+	if n := e.metric(`htc_llm_output_tokens_per_second_count{hardware="Test GPU",model="test-model"}`); n < 1 {
+		t.Errorf("output speeds observed: %v", n)
+	}
 	if v := e.metric(`htc_llm_tokens_total{class="interactive",kind="output",model="test-model"}`); v != 5+20+20+3+3 {
 		t.Errorf("output tokens counted: %v", v)
 	}
