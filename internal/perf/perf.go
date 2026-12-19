@@ -27,10 +27,12 @@ type Profile struct {
 	// Decode maps a number of concurrent requests to the tokens per second
 	// each of them gets.
 	Decode map[int]float64 `json:"decode_tps_per_request"`
-	// StartupSeconds is job start to engine ready, download included.
-	StartupSeconds float64   `json:"startup_seconds"`
-	Slots          int       `json:"slots"`
-	BenchmarkedAt  time.Time `json:"benchmarked_at"`
+	// StartupSeconds is job start to engine ready, download included. Until
+	// StartupMeasured, it is the deployment's expected startup.
+	StartupSeconds  float64   `json:"startup_seconds"`
+	StartupMeasured bool      `json:"startup_measured"`
+	Slots           int       `json:"slots"`
+	BenchmarkedAt   time.Time `json:"benchmarked_at"`
 	// FirstAt is the first benchmark. The earliest one is the price reference.
 	FirstAt time.Time `json:"first_benchmarked_at"`
 	Samples int64     `json:"samples"`
@@ -146,6 +148,9 @@ func (b *Book) Load(ps []Profile) {
 	defer b.mu.Unlock()
 	for _, p := range ps {
 		c := p.clone()
+		if !c.StartupMeasured {
+			c.StartupSeconds = b.expected(c.Key).StartupSeconds
+		}
 		b.profiles[p.Key] = &c
 	}
 }
@@ -321,8 +326,8 @@ func (b *Book) ObserveStartup(k Key, d time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if p := b.profiles[k]; p != nil {
-		if p.BenchmarkedAt.IsZero() || p.Samples == 0 {
-			p.StartupSeconds = d.Seconds()
+		if !p.StartupMeasured {
+			p.StartupSeconds, p.StartupMeasured = d.Seconds(), true
 		} else {
 			p.StartupSeconds += startupAlpha * (d.Seconds() - p.StartupSeconds)
 		}

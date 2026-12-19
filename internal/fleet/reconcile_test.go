@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -170,6 +171,36 @@ LLM_DEPLOYMENT_m_e_ENGINE_COMMAND = /bin/true`, platform))
 		}
 		if !slices.Equal(gone, []string{c.want}) {
 			t.Errorf("%s: gave up workers of %v, want %s", c.name, gone, c.want)
+		}
+	}
+}
+
+// TestStartupMeasuredOnlyWhenSeen: a worker that reports starting and then
+// ready has its startup recorded. One that is ready when it connects, as
+// after the router restarts, has been running for longer than it took to
+// start, and is not measured.
+func TestStartupMeasuredOnlyWhenSeen(t *testing.T) {
+	for _, sawStart := range []bool{true, false} {
+		f, _ := newTestFleet(t, "LLM_DEPLOYMENT_m_d_EXPECT_STARTUP = 600")
+		now := time.Now()
+		c := &tunnel.Conn{Hello: tunnel.Hello{Hardware: "H"}}
+		w := &member{Worker: store.Worker{ID: "w", Model: "m", Deployment: "d", JobID: "1.0"}, conn: c,
+			status: tunnel.Starting, ready: true, readyAt: now.Add(-time.Minute)}
+		f.workers = map[string]*member{"w": w}
+		// Its benchmark, as when it was put in service.
+		f.book.SetBenchmark(perf.Key{Hardware: "H", Model: "m", Deployment: "d"}, 1, 500, map[int]float64{1: 50}, now)
+		if sawStart {
+			var wg sync.WaitGroup
+			f.observe(t.Context(), slog.New(slog.DiscardHandler), w, c, &wg, tunnel.Status{State: tunnel.Starting})
+		}
+		f.reconcile(t.Context(), []pool.Job{{ID: "1.0", WorkerID: "w", State: pool.Running, StartedAt: now.Add(-6 * time.Minute)}})
+		p, _ := f.book.Measured(perf.Key{Hardware: "H", Model: "m", Deployment: "d"})
+		got := f.book.Get(perf.Key{Hardware: "H", Model: "m", Deployment: "d"}).StartupSeconds
+		switch {
+		case sawStart && (!p.StartupMeasured || math.Abs(got-300) > 1):
+			t.Errorf("seen starting: startup %v, measured %v; want 300, true", got, p.StartupMeasured)
+		case !sawStart && (p.StartupMeasured || got != 600):
+			t.Errorf("ready on connecting: startup %v, measured %v; want the configured 600, false", got, p.StartupMeasured)
 		}
 	}
 }
