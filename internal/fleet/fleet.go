@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"math"
@@ -59,6 +60,10 @@ type Fleet struct {
 	fbMu     sync.Mutex
 	fellBack map[string]time.Time
 
+	// fixed are the deployments at fixed addresses, each one worker.
+	fixed   []*fixedDep
+	started time.Time
+
 	mu      sync.Mutex
 	workers map[string]*member
 	deps    map[string]*depState // "model/deployment"
@@ -108,7 +113,19 @@ func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, 
 		kick: make(chan struct{}, 1), quarantined: make(chan string, 64),
 		workers: map[string]*member{}, deps: map[string]*depState{},
 		surplus: map[string]time.Time{}, strikes: map[string][]time.Time{},
-		fellBack: map[string]time.Time{},
+		fellBack: map[string]time.Time{}, started: time.Now(),
+	}
+	for _, m := range cfg.Models {
+		for _, d := range m.Deployments {
+			if !d.Fixed() {
+				continue
+			}
+			up, err := newUpstream(m, d)
+			if err != nil {
+				return nil, fmt.Errorf("LLM_DEPLOYMENT_%s_%s: %w", m.Tag, d.Name, err)
+			}
+			f.fixed = append(f.fixed, &fixedDep{id: m.Name + "/" + d.Name, m: m, d: d, up: up, state: fixedChecking})
+		}
 	}
 	ws, err := st.Workers(ctx)
 	if err != nil {
@@ -121,8 +138,15 @@ func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, 
 	return f, nil
 }
 
-// SetScheduler breaks the cycle between the two.
-func (f *Fleet) SetScheduler(s *sched.Scheduler, pin string) { f.sched, f.pin = s, pin }
+// SetScheduler breaks the cycle between the two. The deployments at fixed
+// addresses join it out of service until their first check.
+func (f *Fleet) SetScheduler(s *sched.Scheduler, pin string) {
+	f.sched, f.pin = s, pin
+	for _, x := range f.fixed {
+		s.AddWorker(x.worker())
+		s.Drain(x.id)
+	}
+}
 
 // Quarantine is called by the scheduler, which holds its lock.
 func (f *Fleet) Quarantine(worker string) {
@@ -167,8 +191,12 @@ func (f *Fleet) Outlook(model string) sched.Outlook {
 		o.Growable = o.Growable || (!s.blocked && s.ready+s.pending < s.max)
 	}
 	o.Growable = o.Growable && total < m.MaxWorkers
-	if all == 0 {
+	if all == 0 && m.RunsJobs() {
 		f.Kick() // nothing has been submitted; do not wait for the next interval
+	}
+	// A deployment at a fixed address that is out of service is expected back.
+	for _, x := range f.fixed {
+		o.Growable = o.Growable || (x.m.Name == m.Name && x.state != fixedReady)
 	}
 	return o
 }
@@ -177,6 +205,9 @@ func (f *Fleet) Outlook(model string) sched.Outlook {
 func (f *Fleet) supply(m *config.Model, now time.Time) []supply {
 	out := make([]supply, 0, len(m.Deployments))
 	for _, d := range m.Deployments {
+		if d.Fixed() {
+			continue
+		}
 		s := supply{name: d.Name, max: d.MaxWorkers, speed: f.book.DeploymentSpeed(m.Name, d.Name)}
 		for _, w := range f.workers {
 			if w.Model != m.Name || w.Deployment != d.Name || w.removing || w.expiring {
@@ -349,36 +380,18 @@ func (f *Fleet) leaving(log *slog.Logger, w *member, reason string) {
 // commission benchmarks a ready worker and puts it into service.
 func (f *Fleet) commission(ctx context.Context, log *slog.Logger, w *member, c *tunnel.Conn) {
 	m := f.cfg.Model(w.Model)
-	if m == nil || m.Deployment(w.Deployment) == nil {
+	if m == nil || m.Deployment(w.Deployment) == nil || m.Deployment(w.Deployment).Fixed() {
 		return // reconcile will remove it
 	}
 	d := m.Deployment(w.Deployment)
 	k := perf.Key{Hardware: c.Hello.Hardware, Model: w.Model, Deployment: w.Deployment}
-	old, known := f.book.Measured(k)
-	full := !known || old.Slots != d.Slots || time.Since(old.BenchmarkedAt) > f.cfg.Scaling.ProfileMaxAge.D()
-	ratio := 1.0
-	res, err := benchmark(ctx, c, m, d.Slots, full)
-	switch {
-	case errors.Is(err, errNoBenchmark):
-	case err != nil:
+	res, ratio, err := f.measure(ctx, log, w.ID, c.Hello.Machine, c, m, d, k)
+	if err != nil && !errors.Is(err, errNoBenchmark) {
 		if ctx.Err() == nil {
 			log.Error("benchmark failed", "err", err)
 			f.failed(w, c.Hello.Machine, "benchmark")
 		}
 		return
-	default:
-		log.Info("benchmark", "full", full, "prefill_tps", math.Round(res.prefill), "decode_tps_per_request", res.decode)
-		if full {
-			f.book.SetBenchmark(k, d.Slots, res.prefill, res.decode, time.Now())
-		} else {
-			ratio = res.prefill / old.PrefillTPS
-			if r, ok := res.decode[1]; ok {
-				ratio = r / old.DecodeAt(1)
-			}
-		}
-		if err := f.store.AddBenchmark(ctx, store.Benchmark{At: time.Now(), Worker: w.ID, Machine: c.Hello.Machine, Key: k, PrefillTPS: res.prefill, Decode: res.decode}); err != nil {
-			log.Warn("saving benchmark", "err", err)
-		}
 	}
 
 	f.mu.Lock()
@@ -405,6 +418,31 @@ func (f *Fleet) commission(ctx context.Context, log *slog.Logger, w *member, c *
 		f.sched.Drain(w.ID)
 	}
 	log.Info("worker in service")
+}
+
+// measure benchmarks an engine that is not in service yet and records the
+// result: as the profile if there is none, or it is out of date, and otherwise
+// as ratio, the engine's speed over its profile's.
+func (f *Fleet) measure(ctx context.Context, log *slog.Logger, worker, machine string, rt http.RoundTripper, m *config.Model, d *config.Deployment, k perf.Key) (res result, ratio float64, err error) {
+	old, known := f.book.Measured(k)
+	full := !known || old.Slots != d.Slots || time.Since(old.BenchmarkedAt) > f.cfg.Scaling.ProfileMaxAge.D()
+	ratio = 1
+	if res, err = benchmark(ctx, rt, m, d.Slots, full); err != nil {
+		return res, ratio, err
+	}
+	log.Info("benchmark", "full", full, "prefill_tps", math.Round(res.prefill), "decode_tps_per_request", res.decode)
+	if full {
+		f.book.SetBenchmark(k, d.Slots, res.prefill, res.decode, time.Now())
+	} else {
+		ratio = res.prefill / old.PrefillTPS
+		if r, ok := res.decode[1]; ok {
+			ratio = r / old.DecodeAt(1)
+		}
+	}
+	if err := f.store.AddBenchmark(ctx, store.Benchmark{At: time.Now(), Worker: worker, Machine: machine, Key: k, PrefillTPS: res.prefill, Decode: res.decode}); err != nil {
+		log.Warn("saving benchmark", "err", err)
+	}
+	return res, ratio, nil
 }
 
 // failed records a worker that cannot be used and has its job removed. A
@@ -461,6 +499,11 @@ func (f *Fleet) avoid(now time.Time) []string {
 
 // Run reconciles and scales until ctx ends.
 func (f *Fleet) Run(ctx context.Context) {
+	var watching sync.WaitGroup
+	defer watching.Wait()
+	for _, x := range f.fixed {
+		watching.Go(func() { f.watchFixed(ctx, x) })
+	}
 	tick := time.NewTicker(f.cfg.Scaling.Interval.D())
 	defer tick.Stop()
 	for {
@@ -488,6 +531,12 @@ func (f *Fleet) Run(ctx context.Context) {
 			if w != nil {
 				f.log.Error("worker keeps failing requests; replacing it", "worker", id, "machine", machine)
 				f.failed(w, machine, "serving")
+			}
+			for _, x := range f.fixed {
+				if x.id == id {
+					f.log.Error("fixed-address deployment keeps failing requests; out of service until its next check",
+						"model", x.m.Name, "deployment", x.d.Name)
+				}
 			}
 		}
 	}
@@ -577,7 +626,7 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 		switch {
 		case w.removing:
 			remove["replaced by the router"] = append(remove["replaced by the router"], j.ID)
-		case m == nil || m.Name != w.Model || m.Deployment(w.Deployment) == nil:
+		case m == nil || m.Name != w.Model || m.Deployment(w.Deployment) == nil || m.Deployment(w.Deployment).Fixed():
 			w.removing = true
 			remove["no longer configured"] = append(remove["no longer configured"], j.ID)
 		case j.State == pool.Held:
@@ -699,6 +748,9 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 		if w.State == sched.Ready.String() {
 			capacity += w.Speed
 			ready = append(ready, w)
+			if dep := m.Deployment(w.Key.Deployment); dep != nil && dep.Fixed() {
+				d.fixed += w.Speed
+			}
 		}
 	}
 
@@ -889,6 +941,9 @@ type Member struct {
 	Via         string    `json:"via,omitempty"`
 	InService   bool      `json:"in_service"`
 	SubmittedAt time.Time `json:"submitted_at"`
+	// Fixed marks a deployment at a fixed address, which has no job. Its
+	// SubmittedAt is when the router started.
+	Fixed bool `json:"fixed,omitempty"`
 	// JobStartedAt is the start of the job's current run.
 	JobStartedAt time.Time `json:"job_started_at,omitzero"`
 	// ReadySince is when the worker went into service.
@@ -901,11 +956,14 @@ type Member struct {
 }
 
 // Phase groups a worker by where it is in its life: idle (the job waits for a
-// machine), starting, in_service or removing.
+// machine), starting, in_service or removing; or, at a fixed address,
+// in_service or unavailable.
 func (m Member) Phase() string {
 	switch {
 	case m.State == "removing":
 		return "removing"
+	case m.Fixed && !m.InService:
+		return "unavailable"
 	case m.InService:
 		return "in_service"
 	case m.JobState == string(pool.Idle) && m.State == "waiting":
@@ -914,11 +972,20 @@ func (m Member) Phase() string {
 	return "starting"
 }
 
-// Members lists every worker job.
+// Pending reports whether the worker is on its way into service.
+func (m Member) Pending() bool {
+	p := m.Phase()
+	return p == "idle" || p == "starting"
+}
+
+// Members lists every worker job, and every deployment at a fixed address.
 func (f *Fleet) Members() []Member {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]Member, 0, len(f.workers))
+	out := make([]Member, 0, len(f.workers)+len(f.fixed))
+	for _, x := range f.fixed {
+		out = append(out, x.member(f.started))
+	}
 	for _, w := range f.workers {
 		v := Member{ID: w.ID, Job: w.JobID, Model: w.Model, Deployment: w.Deployment, JobState: string(w.job.State),
 			State: "waiting", Machine: w.job.Machine, InService: w.ready, SubmittedAt: w.SubmittedAt, JobStartedAt: w.job.StartedAt,

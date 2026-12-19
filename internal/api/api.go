@@ -274,7 +274,7 @@ func (s *Server) entries() []modelEntry {
 			a.Queued += n
 		}
 		for _, w := range members {
-			if w.Model == m.Name && !w.InService && w.State != "removing" {
+			if w.Model == m.Name && w.Pending() {
 				a.Pending++
 			}
 		}

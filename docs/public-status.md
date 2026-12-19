@@ -16,7 +16,8 @@ Per model:
   its copies have reported;
 - state: **ready** (a copy answers requests), **starting** (a copy is loading,
   with an estimate of the time left, or waiting for a GPU), or **asleep** (no
-  copy; the first request starts one) with the usual startup time;
+  copy; the first request starts one) with the usual startup time, or
+  **unavailable** (every deployment is at a fixed address and none answers);
 - copies ready and starting;
 - requests running, and waiting by priority;
 - over the last 24 hours and the last 7 days: requests, prompt tokens, output

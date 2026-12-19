@@ -32,6 +32,9 @@ const (
 	stateReady    = "ready"
 	stateStarting = "starting"
 	stateAsleep   = "asleep"
+	// stateUnavailable is a model that has no copy ready and cannot start
+	// one: its deployments are at fixed addresses, and none answers.
+	stateUnavailable = "unavailable"
 )
 
 // PublicStatus is everything the public page shows.
@@ -46,7 +49,7 @@ type PublicModel struct {
 	Description   string   `json:"description"`
 	ContextLength *int     `json:"context_length"`
 	GPUs          []string `json:"gpus"`
-	// State is ready, starting or asleep.
+	// State is ready, starting, asleep or unavailable.
 	State          string `json:"state"`
 	CopiesReady    int    `json:"copies_ready"`
 	CopiesStarting int    `json:"copies_starting"`
@@ -213,12 +216,15 @@ func (s *Server) BuildPublic(ctx context.Context, now time.Time) (*PublicStatus,
 		}
 		var starting []fleet.Member
 		for _, w := range members {
-			if w.Model == m.Name && !w.InService && w.Phase() != "removing" {
+			if w.Model == m.Name && w.Pending() {
 				starting = append(starting, w)
 			}
 		}
 		pm.CopiesStarting = len(starting)
 		pm.State, pm.StartsIn, pm.WaitingForGPU = classify(now, pm.CopiesReady, starting, s.usualStartup)
+		if pm.State == stateAsleep && !m.RunsJobs() {
+			pm.State = stateUnavailable
+		}
 		for i := range windows {
 			t := totals(cur.models[m.Name], bases[i], m.Name, spent[i][m.Name], spentSince[i])
 			if i == 0 {
@@ -238,17 +244,22 @@ func waiting(st sched.Stats) PublicWaiting {
 }
 
 // usualDeployment is the deployment a model starts on first: the first that
-// may run at all, as the scaler picks.
+// may run at all, as the scaler picks. A model whose deployments are all at
+// fixed addresses has none.
 func usualDeployment(m *config.Model) *config.Deployment {
+	var first *config.Deployment
 	for _, d := range m.Deployments {
+		if d.Fixed() {
+			continue
+		}
 		if d.MaxWorkers > 0 {
 			return d
 		}
+		if first == nil {
+			first = d
+		}
 	}
-	if len(m.Deployments) > 0 {
-		return m.Deployments[0]
-	}
-	return nil
+	return first
 }
 
 // usualStartup is how long a copy usually takes from job start to ready, on

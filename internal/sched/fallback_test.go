@@ -342,3 +342,35 @@ func TestGivingUpWhileDue(t *testing.T) {
 		}
 	})
 }
+
+// A worker put back into service takes what waits for it, and what may fall
+// back to it.
+func TestResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.worker("big", "b")
+		f.worker("small", "s")
+		f.Drain("b")
+		f.Drain("s")
+		own := f.wait(t.Context(), &Request{ID: "own", User: "own", Model: "big", Class: Batch, PromptTokens: 1, ExpectedOutput: 100})
+		fb := f.wait(t.Context(), fbReq("fb", Interactive, "small"))
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		if granted(own) != nil || granted(fb) != nil {
+			t.Fatal("granted by a draining worker")
+		}
+		f.Resume("s")
+		synctest.Wait()
+		l := granted(fb)
+		if l == nil || l.Worker.ID != "s" || !slices.Equal(f.moves, []string{"big>small"}) {
+			t.Fatalf("fallback: %v %v", l, f.moves)
+		}
+		f.Resume("b")
+		synctest.Wait()
+		if l := granted(own); l == nil || l.Worker.ID != "b" {
+			t.Fatalf("own: %v", l)
+		}
+		f.Resume("b") // already in service
+		f.Resume("gone")
+	})
+}

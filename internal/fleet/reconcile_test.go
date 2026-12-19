@@ -25,16 +25,18 @@ import (
 
 // removals is a pool that records what is submitted and removed.
 type removals struct {
-	mu        sync.Mutex
-	submitted []string
-	removed   []string
+	mu          sync.Mutex
+	submitted   []string
+	deployments []string
+	removed     []string
 }
 
-func (p *removals) Submit(context.Context, pool.Spec) (string, error) {
+func (p *removals) Submit(_ context.Context, s pool.Spec) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	id := fmt.Sprintf("%d.0", 100+len(p.submitted))
 	p.submitted = append(p.submitted, id)
+	p.deployments = append(p.deployments, s.Deployment)
 	return id, nil
 }
 func (p *removals) List(context.Context) ([]pool.Job, error)    { return nil, nil }

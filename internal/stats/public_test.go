@@ -177,6 +177,46 @@ func TestPublicModels(t *testing.T) {
 	}
 }
 
+// A model at a fixed address is ready while it answers, and otherwise
+// unavailable, since nothing can start; with a deployment in jobs it is asleep.
+func TestPublicFixed(t *testing.T) {
+	now := time.Now()
+	fixed := func(name string) *config.Deployment {
+		return &config.Deployment{Name: name, Slots: 8, Hardware: "NVIDIA A100", URL: "http://h/v1", UpstreamModel: "x"}
+	}
+	ms := []*config.Model{
+		{Name: "on", MaxWorkers: 1, Deployments: []*config.Deployment{fixed("k")}},
+		{Name: "off", MaxWorkers: 1, Deployments: []*config.Deployment{fixed("k")}},
+		{Name: "mixed", MaxWorkers: 1, Deployments: []*config.Deployment{fixed("k"), deployment("j", 1, "NVIDIA GB10", 8*time.Minute)}},
+	}
+	var members []fleet.Member
+	for _, m := range ms {
+		members = append(members, fleet.Member{ID: m.Name + "/k", Model: m.Name, Deployment: "k", State: "unreachable", Hardware: "NVIDIA A100", Fixed: true})
+	}
+	members[0].State, members[0].InService = "ready", true
+	s := publicServer(t, now, ms, members, nil)
+	for _, m := range ms {
+		s.Sched.AddWorker(&sched.Worker{ID: m.Name + "/k", Key: perf.Key{Hardware: "NVIDIA A100", Model: m.Name, Deployment: "k"}, Slots: 8, KVBlocks: 10})
+		if m.Name != "on" {
+			s.Sched.Drain(m.Name + "/k")
+		}
+	}
+	got, err := s.BuildPublic(t.Context(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	on, off, mixed := got.Models[0], got.Models[1], got.Models[2]
+	if on.State != "ready" || on.CopiesReady != 1 || on.CopiesStarting != 0 || on.Startup != nil || strings.Join(on.GPUs, ",") != "NVIDIA A100" {
+		t.Errorf("on: %+v", on)
+	}
+	if off.State != "unavailable" || off.CopiesReady != 0 || off.CopiesStarting != 0 || off.StartsIn != nil || off.Startup != nil {
+		t.Errorf("off: %+v", off)
+	}
+	if mixed.State != "asleep" || mixed.Startup == nil || *mixed.Startup != 480 || strings.Join(mixed.GPUs, ",") != "NVIDIA A100,NVIDIA GB10" {
+		t.Errorf("mixed: %+v", mixed)
+	}
+}
+
 func TestWaiting(t *testing.T) {
 	st := sched.Stats{Queued: map[sched.Class]int{sched.Interactive: 2, sched.Batch: 5}}
 	if w := waiting(st); w != (PublicWaiting{Interactive: 2, Batch: 5}) {
@@ -368,6 +408,7 @@ func TestPublicDoesNotLeak(t *testing.T) {
 		"987654.3", "987655.0", "worker-leak-id-31", "worker-leak-id-32",
 		"dep-secret-7f3a", "secret-bucket-path", "ccb-leak-via-9",
 		"CUDA error: leaked-error-string-xyz", "leaked-error-string-xyz",
+		"fixed-leak-host", "upstream-leak-name", "fixed-dep-secret-4c",
 	}
 	d := deployment("dep-secret-7f3a", 2, "", 5*time.Minute)
 	d.ModelURL = "osdf:///secret-bucket-path/weights"
@@ -375,6 +416,8 @@ func TestPublicDoesNotLeak(t *testing.T) {
 	ms := []*config.Model{
 		{Name: "visible-model", Description: "A model anyone may see", ContextLength: 8192, MaxWorkers: 2, Deployments: []*config.Deployment{d}},
 		{Name: "other-model", MaxWorkers: 1, Deployments: []*config.Deployment{deployment("dep-secret-7f3a", 1, "", time.Minute)}},
+		{Name: "fixed-model", ContextLength: 4096, MaxWorkers: 1, Deployments: []*config.Deployment{{Name: "fixed-dep-secret-4c", Slots: 8,
+			Hardware: "NVIDIA A100", URL: "http://fixed-leak-host.leak.example:80/v1", UpstreamModel: "upstream-leak-name/x"}}},
 	}
 	members := []fleet.Member{
 		{ID: "worker-leak-id-31", Job: "987654.3", Model: "visible-model", Deployment: "dep-secret-7f3a", JobState: "running", State: "ready",
@@ -383,11 +426,15 @@ func TestPublicDoesNotLeak(t *testing.T) {
 		{ID: "worker-leak-id-32", Job: "987655.0", Model: "other-model", Deployment: "dep-secret-7f3a", JobState: "running",
 			State: "CUDA error: leaked-error-string-xyz", Machine: "gpu-leak-host-78.leak.example", Via: "CUDA error: leaked-error-string-xyz",
 			SubmittedAt: now.Add(-time.Minute), JobStartedAt: now.Add(-30 * time.Second)},
+		{ID: "fixed-model/fixed-dep-secret-4c", Model: "fixed-model", Deployment: "fixed-dep-secret-4c", State: "ready", Hardware: "NVIDIA A100",
+			InService: true, Fixed: true, SubmittedAt: now.Add(-time.Hour), ReadySince: now.Add(-time.Hour)},
 	}
 	weights := map[string]float64{"zebra-leak-user@leak.example": 3}
 	s := publicServer(t, now, ms, members, weights)
 	s.Sched.AddWorker(&sched.Worker{ID: "worker-leak-id-31", Machine: "gpu-leak-host-77.leak.example", Slots: 4, KVBlocks: 10,
 		Key: perf.Key{Hardware: "NVIDIA H100", Model: "visible-model", Deployment: "dep-secret-7f3a"}})
+	s.Sched.AddWorker(&sched.Worker{ID: "fixed-model/fixed-dep-secret-4c", Slots: 8, KVBlocks: 10, Reliable: true,
+		Key: perf.Key{Hardware: "NVIDIA A100", Model: "fixed-model", Deployment: "fixed-dep-secret-4c"}})
 	l, err := s.Sched.Acquire(ctx, &sched.Request{ID: "987654.3", User: "zebra-leak-user@leak.example", Model: "visible-model",
 		Class: sched.Interactive, PromptTokens: 100, ExpectedOutput: 10})
 	if err != nil {
@@ -439,7 +486,8 @@ func TestPublicDoesNotLeak(t *testing.T) {
 
 	// The fixture does reach the page.
 	js := page["/public/api/status"]
-	for _, want := range []string{`"visible-model"`, `"NVIDIA H100"`, `"copies_ready":1`, `"requests_running":1`, `"gpu_hours":2`, `"context_length":8192`} {
+	for _, want := range []string{`"visible-model"`, `"NVIDIA H100"`, `"copies_ready":1`, `"requests_running":1`, `"gpu_hours":2`, `"context_length":8192`,
+		`"fixed-model"`, `"NVIDIA A100"`} {
 		if !strings.Contains(js, want) {
 			t.Errorf("status lacks %s: %s", want, js)
 		}
@@ -452,7 +500,7 @@ func TestPublicDoesNotLeak(t *testing.T) {
 	}
 	admin, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	for _, want := range []string{"zebra-leak-user@leak.example", "gpu-leak-host-77.leak.example", "987654.3", "worker-leak-id-31"} {
+	for _, want := range []string{"zebra-leak-user@leak.example", "gpu-leak-host-77.leak.example", "987654.3", "worker-leak-id-31", "fixed-dep-secret-4c"} {
 		if !strings.Contains(string(admin), want) {
 			t.Errorf("the admin page lacks %s, so the fixture proves nothing", want)
 		}

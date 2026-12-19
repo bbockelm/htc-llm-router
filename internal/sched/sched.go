@@ -656,6 +656,20 @@ func (s *Scheduler) Drain(id string) {
 	}
 }
 
+// Resume puts a draining or quarantined worker back into service, with its
+// failures forgiven.
+func (s *Scheduler) Resume(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if w := s.workers[id]; w != nil && w.state != Ready {
+		now := time.Now()
+		q := s.models[w.Key.Model]
+		q.touch(now)
+		w.state, w.failures = Ready, 0
+		s.dispatch(q, now)
+	}
+}
+
 // RemoveWorker takes out a worker that is gone. Its requests are told so
 // through their leases.
 func (s *Scheduler) RemoveWorker(id string) {

@@ -207,10 +207,19 @@ type Model struct {
 }
 
 // Deployment is one way to run a model: an engine, its weights, and the
-// machines that suit them.
+// machines that suit them; or a server that is always running at a fixed
+// address.
 type Deployment struct {
 	// Name is the deployment's tag.
-	Name       string
+	Name string
+	// URL is the base of an OpenAI-compatible API that is always running, such
+	// as http://host/v1. A deployment with a URL runs no jobs.
+	URL string `knob:"URL"`
+	// UpstreamModel is the model name the server at URL knows. It defaults to
+	// the model's name.
+	UpstreamModel string `knob:"UPSTREAM_MODEL"`
+	// APIKeyFile holds the bearer key the server at URL wants.
+	APIKeyFile string `knob:"API_KEY_FILE"`
 	Platform   string `knob:"PLATFORM"`
 	MaxWorkers int    `knob:"MAX_WORKERS"`
 	// Slots is how many requests the engine runs at once.
@@ -220,7 +229,8 @@ type Deployment struct {
 	// ModelPath is where the weights are in the job's scratch directory. It
 	// defaults to the last element of ModelURL.
 	ModelPath string `knob:"MODEL_PATH"`
-	// Hardware overrides the hardware name workers detect.
+	// Hardware overrides the hardware name workers detect. A deployment with
+	// a URL must name it.
 	Hardware     string `knob:"HARDWARE"`
 	Requirements string `knob:"REQUIREMENTS"`
 	// Submit holds submit commands, one per line, usually written as a
@@ -355,13 +365,18 @@ func (c *Config) setDefaults() {
 			if d == nil {
 				continue
 			}
-			def(&d.Platform, "linux/arm64")
-			def(&d.MaxWorkers, m.MaxWorkers)
 			def(&d.Slots, 4)
-			def(&d.Engine.Health, "/health")
 			def(&d.Engine.KVCacheTokens, m.ContextLength*d.Slots)
 			def(&d.Expect.PrefillTPS, 500)
 			def(&d.Expect.DecodeTPS, 50)
+			if d.Fixed() {
+				def(&d.UpstreamModel, m.Name)
+				d.URL = strings.TrimRight(d.URL, "/")
+				continue
+			}
+			def(&d.Platform, "linux/arm64")
+			def(&d.MaxWorkers, m.MaxWorkers)
+			def(&d.Engine.Health, "/health")
 			def(&d.Expect.Startup, Duration(10*time.Minute))
 			if d.ModelPath == "" && d.ModelURL != "" {
 				d.ModelPath = urlBase(d.ModelURL)
@@ -396,7 +411,7 @@ func (c *Config) validate() error {
 	if c.API.MaxAttempts < 1 {
 		bad("LLM_ROUTER_MAX_ATTEMPTS must be at least 1")
 	}
-	if c.Workers.Listen == "" && len(c.Workers.CCB.Brokers) == 0 {
+	if c.Workers.Listen == "" && len(c.Workers.CCB.Brokers) == 0 && slices.ContainsFunc(c.Models, (*Model).RunsJobs) {
 		bad("set LLM_ROUTER_WORKER_LISTEN, CCB_ADDRESS or both; otherwise no worker can connect")
 	}
 	if c.Workers.Listen != "" && len(c.Workers.Advertise) == 0 {
@@ -495,11 +510,21 @@ func (c *Config) validate() error {
 				bad("%s: defined twice", where)
 			}
 			names[d.Name] = true
+			if d.Slots < 1 {
+				bad("%s_SLOTS must be at least 1", where)
+			}
+			if d.Fixed() {
+				c.validateFixed(where, d, bad)
+				continue
+			}
+			if d.UpstreamModel != "" || d.APIKeyFile != "" {
+				bad("%s: UPSTREAM_MODEL and API_KEY_FILE go with URL", where)
+			}
 			if len(d.Engine.Command) == 0 {
 				bad("%s_ENGINE_COMMAND is empty", where)
 			}
-			if d.Slots < 1 || d.MaxWorkers < 1 {
-				bad("%s: SLOTS and MAX_WORKERS must be at least 1", where)
+			if d.MaxWorkers < 1 {
+				bad("%s_MAX_WORKERS must be at least 1", where)
 			}
 			if d.MaxRuntime != 0 && d.MaxRuntime.D() < 30*time.Minute {
 				bad("%s_MAX_RUNTIME: at least 30 minutes, or 0 for no limit", where)
@@ -527,6 +552,52 @@ func (c *Config) validate() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// validateFixed checks a deployment with a URL, which has no job.
+func (c *Config) validateFixed(where string, d *Deployment, bad func(string, ...any)) {
+	u, err := url.Parse(d.URL)
+	switch {
+	case err != nil || strings.ContainsAny(d.URL, " \r\n"):
+		bad("%s_URL %q is not a URL", where, d.URL)
+	case u.Scheme != "http" && u.Scheme != "https", u.Host == "":
+		bad("%s_URL %q: want http://host/path or https://host/path", where, d.URL)
+	case u.User != nil || u.RawQuery != "" || u.Fragment != "":
+		bad("%s_URL %q: no user, query or fragment; put a key in %[1]s_API_KEY_FILE", where, d.URL)
+	}
+	if strings.ContainsFunc(d.UpstreamModel, func(r rune) bool { return r == '"' || r == '\\' || r < ' ' }) {
+		bad("%s_UPSTREAM_MODEL %q: no quotes, backslashes or control characters", where, d.UpstreamModel)
+	}
+	if d.Hardware == "" {
+		bad("%s_HARDWARE: name the hardware behind %[1]s_URL", where)
+	}
+	if d.APIKeyFile != "" && !filepath.IsAbs(d.APIKeyFile) {
+		bad("%s_API_KEY_FILE %q: write an absolute path", where, d.APIKeyFile)
+	}
+	var job []string
+	for knob, set := range map[string]bool{
+		"PLATFORM": d.Platform != "", "MAX_WORKERS": d.MaxWorkers != 0, "MODEL_URL": d.ModelURL != "", "MODEL_PATH": d.ModelPath != "",
+		"REQUIREMENTS": d.Requirements != "", "SUBMIT": len(d.Submit) > 0, "ENGINE_COMMAND": len(d.Engine.Command) > 0,
+		"ENGINE_ENV": len(d.Engine.Env) > 0, "ENGINE_HEALTH": d.Engine.Health != "", "EXPECT_STARTUP": d.Expect.Startup != 0,
+		"MAX_RUNTIME": d.MaxRuntime != 0,
+	} {
+		if set {
+			job = append(job, knob)
+		}
+	}
+	if len(job) > 0 {
+		slices.Sort(job)
+		bad("%s_URL: a deployment at a fixed address runs no jobs, so it cannot have %s", where, strings.Join(job, ", "))
+	}
+}
+
+// Fixed reports whether the deployment is a server at a fixed address, which
+// runs no jobs.
+func (d *Deployment) Fixed() bool { return d.URL != "" }
+
+// RunsJobs reports whether any of the model's deployments runs jobs.
+func (m *Model) RunsJobs() bool {
+	return m != nil && slices.ContainsFunc(m.Deployments, func(d *Deployment) bool { return d != nil && !d.Fixed() })
 }
 
 // Model returns the model with this name or alias.

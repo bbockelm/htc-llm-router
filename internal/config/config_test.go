@@ -180,3 +180,76 @@ LLM_MODEL_m_FALLBACK_AFTER = 90s
 		}
 	}
 }
+
+const fixed = `
+LLM_ROUTER_STATE_DIR = /s
+LLM_ROUTER_MODELS = gpt
+LLM_MODEL_gpt_NAME = gpt-oss-20b
+LLM_MODEL_gpt_DEPLOYMENTS = k8s
+LLM_DEPLOYMENT_gpt_k8s_URL = http://gpt-oss-20b.chtc.svc.cluster.local:80/v1/
+LLM_DEPLOYMENT_gpt_k8s_HARDWARE = NVIDIA A100
+`
+
+func TestFixedAddress(t *testing.T) {
+	// With no job anywhere, workers need no way in.
+	c, err := load(t, fixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := c.Model("gpt-oss-20b")
+	d := m.Deployment("k8s")
+	if !d.Fixed() || m.RunsJobs() || d.URL != "http://gpt-oss-20b.chtc.svc.cluster.local:80/v1" || d.UpstreamModel != "gpt-oss-20b" ||
+		d.Slots != 4 || d.Platform != "" || d.MaxWorkers != 0 || d.Engine.Health != "" || d.Expect.Startup != 0 || d.Expect.DecodeTPS != 50 ||
+		d.Engine.KVCacheTokens != 4*8192 {
+		t.Errorf("%+v", d)
+	}
+	c, err = load(t, fixed+`
+LLM_DEPLOYMENT_gpt_k8s_UPSTREAM_MODEL = openai/gpt-oss-20b
+LLM_DEPLOYMENT_gpt_k8s_SLOTS = 16
+LLM_DEPLOYMENT_gpt_k8s_API_KEY_FILE = /etc/key
+LLM_DEPLOYMENT_gpt_k8s_ENGINE_CONTINUATION = vllm
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := c.Models[0].Deployments[0]; d.UpstreamModel != "openai/gpt-oss-20b" || d.Slots != 16 || d.APIKeyFile != "/etc/key" || len(c.Warnings) > 0 {
+		t.Errorf("%+v %v", d, c.Warnings)
+	}
+	// Mixed with a job deployment, which does need a way in.
+	_, err = load(t, small+"LLM_MODEL_m_DEPLOYMENTS = d k8s\nLLM_DEPLOYMENT_m_k8s_URL = https://h/v1\nLLM_DEPLOYMENT_m_k8s_HARDWARE = X\n")
+	if err != nil {
+		t.Error(err)
+	}
+	if _, err := load(t, fixed+"LLM_ROUTER_MODELS = gpt m\n"+strings.Join(strings.Split(small, "\n")[5:], "\n")); err == nil ||
+		!strings.Contains(err.Error(), "no worker can connect") {
+		t.Errorf("a job deployment without a way in: %v", err)
+	}
+
+	for _, x := range []struct{ extra, want string }{
+		{"LLM_DEPLOYMENT_gpt_k8s_ENGINE_COMMAND = vllm serve", "cannot have ENGINE_COMMAND"},
+		{"LLM_DEPLOYMENT_k8s_SUBMIT = request_gpus = 1", "cannot have SUBMIT"},
+		{"LLM_DEPLOYMENT_gpt_k8s_MODEL_URL = osdf:///m\nLLM_DEPLOYMENT_gpt_k8s_PLATFORM = linux/amd64", "cannot have MODEL_URL, PLATFORM"},
+		{"LLM_DEPLOYMENT_gpt_k8s_MAX_WORKERS = 2", "cannot have MAX_WORKERS"},
+		{"LLM_DEPLOYMENT_gpt_k8s_EXPECT_STARTUP = 60", "cannot have EXPECT_STARTUP"},
+		{"LLM_DEPLOYMENT_gpt_k8s_ENGINE_HEALTH = /health", "cannot have ENGINE_HEALTH"},
+		{"LLM_DEPLOYMENT_gpt_k8s_MAX_RUNTIME = 7200", "cannot have MAX_RUNTIME"},
+		{"LLM_DEPLOYMENT_gpt_k8s_HARDWARE =", "LLM_DEPLOYMENT_gpt_k8s_HARDWARE: name the hardware"},
+		{"LLM_DEPLOYMENT_gpt_k8s_URL = gpt-oss-20b:80/v1", "want http://host/path"},
+		{"LLM_DEPLOYMENT_gpt_k8s_URL = ftp://h/v1", "want http://host/path"},
+		{"LLM_DEPLOYMENT_gpt_k8s_URL = http://h/v1?key=x", "no user, query or fragment"},
+		{"LLM_DEPLOYMENT_gpt_k8s_URL = http://u:p@h/v1", "no user, query or fragment"},
+		{"LLM_DEPLOYMENT_gpt_k8s_API_KEY_FILE = key", "API_KEY_FILE \"key\": write an absolute path"},
+		{`LLM_DEPLOYMENT_gpt_k8s_UPSTREAM_MODEL = a"b`, "no quotes"},
+		{"LLM_DEPLOYMENT_gpt_k8s_SLOTS = -1", "LLM_DEPLOYMENT_gpt_k8s_SLOTS must be at least 1"},
+	} {
+		_, err := load(t, fixed+x.extra+"\n")
+		if err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v", x.extra, err)
+		}
+	}
+	for _, extra := range []string{"LLM_DEPLOYMENT_m_d_UPSTREAM_MODEL = x", "LLM_DEPLOYMENT_d_API_KEY_FILE = /k"} {
+		if _, err := load(t, small+extra+"\n"); err == nil || !strings.Contains(err.Error(), "go with URL") {
+			t.Errorf("%s: %v", extra, err)
+		}
+	}
+}

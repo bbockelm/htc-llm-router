@@ -5,7 +5,7 @@
 	const $ = (id) => document.getElementById(id);
 	const { num, compact, secs, when, el, Table } = window.ui;
 
-	const RANK = { ready: 0, starting: 1, asleep: 2 };
+	const RANK = { ready: 0, starting: 1, asleep: 2, unavailable: 3 };
 
 	function about(v) {
 		return "about " + secs(Math.max(60, Math.round(v / 60) * 60));
@@ -19,6 +19,7 @@
 			if (m.starts_in_seconds < 30) return "Starting, any moment now";
 			return "Starting, " + about(m.starts_in_seconds) + " left";
 		}
+		if (m.state === "unavailable") return "Unavailable";
 		const usual = m.usual_startup_seconds === null ? "" : " (takes " + about(m.usual_startup_seconds) + ")";
 		return "Asleep: starts on the first request" + usual;
 	}
