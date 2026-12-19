@@ -82,6 +82,10 @@ type member struct {
 	connected bool
 	// measured is the start of the run whose startup time has been recorded.
 	measured time.Time
+	// sawStart is whether the worker, on this connection, reported that its
+	// engine was starting. One that was already ready when it connected, as
+	// after the router restarts, started at a time the router did not see.
+	sawStart bool
 	removing bool
 	// expiring workers are near their job's runtime limit and no longer count
 	// toward capacity, so that a replacement starts in time.
@@ -228,7 +232,7 @@ func (f *Fleet) Handle(ctx context.Context, c *tunnel.Conn) {
 			return
 		}
 		if w.conn == nil {
-			w.conn, w.done, w.status, w.connected = c, done, tunnel.Starting, true
+			w.conn, w.done, w.status, w.connected, w.sawStart = c, done, tunnel.Starting, true, false
 			break
 		}
 		old, oldDone := w.conn, w.done
@@ -302,6 +306,9 @@ func (f *Fleet) observe(ctx context.Context, log *slog.Logger, w *member, c *tun
 	f.mu.Lock()
 	old := w.status
 	w.status = s.State
+	if s.State == tunnel.Starting {
+		w.sawStart = true
+	}
 	f.mu.Unlock()
 	if old == s.State {
 		return
@@ -559,10 +566,12 @@ func (f *Fleet) reconcile(ctx context.Context, jobs []pool.Job) {
 		w.job, w.seen, w.JobID = j, true, j.ID
 		if w.ready && !j.StartedAt.IsZero() && !j.StartedAt.Equal(w.measured) {
 			w.measured = j.StartedAt
-			k := perf.Key{Hardware: w.conn.Hello.Hardware, Model: w.Model, Deployment: w.Deployment}
-			d := w.readyAt.Sub(j.StartedAt)
-			f.book.ObserveStartup(k, d)
-			f.met.Startup.WithLabelValues(w.Model, k.Hardware, w.Deployment).Observe(d.Seconds())
+			if w.sawStart {
+				k := perf.Key{Hardware: w.conn.Hello.Hardware, Model: w.Model, Deployment: w.Deployment}
+				d := w.readyAt.Sub(j.StartedAt)
+				f.book.ObserveStartup(k, d)
+				f.met.Startup.WithLabelValues(w.Model, k.Hardware, w.Deployment).Observe(d.Seconds())
+			}
 		}
 		m := f.cfg.Model(w.Model)
 		switch {

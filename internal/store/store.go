@@ -60,7 +60,10 @@ ALTER TABLE usage ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_history ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_history ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE usage_history ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;`,
+ALTER TABLE usage_history ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;`, `
+-- Startup times recorded before this counted the whole run of a worker that
+-- reconnected after the router restarted; they are measured again.
+ALTER TABLE profiles ADD COLUMN startup_measured INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens or creates the database.
@@ -125,9 +128,10 @@ func (s *Store) SaveProfiles(ctx context.Context, ps []perf.Profile) error {
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		for _, p := range ps {
-			_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO profiles VALUES (?,?,?,?,?,?,?,?,?)`,
+			_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO profiles (hardware, model, deployment, prefill_tps, startup_seconds, slots,
+				benchmarked_at, first_at, samples, startup_measured) VALUES (?,?,?,?,?,?,?,?,?,?)`,
 				p.Hardware, p.Model, p.Deployment, p.PrefillTPS, p.StartupSeconds, p.Slots,
-				p.BenchmarkedAt.UnixMilli(), p.FirstAt.UnixMilli(), p.Samples)
+				p.BenchmarkedAt.UnixMilli(), p.FirstAt.UnixMilli(), p.Samples, p.StartupMeasured)
 			if err != nil {
 				return err
 			}
@@ -151,11 +155,11 @@ func (s *Store) SaveProfiles(ctx context.Context, ps []perf.Profile) error {
 // Profiles returns every saved profile.
 func (s *Store) Profiles(ctx context.Context) ([]perf.Profile, error) {
 	byKey := map[perf.Key]*perf.Profile{}
-	err := s.each(ctx, `SELECT hardware, model, deployment, prefill_tps, startup_seconds, slots, benchmarked_at, first_at, samples FROM profiles`,
+	err := s.each(ctx, `SELECT hardware, model, deployment, prefill_tps, startup_seconds, slots, benchmarked_at, first_at, samples, startup_measured FROM profiles`,
 		func(r *sql.Rows) error {
 			p := &perf.Profile{Decode: map[int]float64{}}
 			var at, first int64
-			if err := r.Scan(&p.Hardware, &p.Model, &p.Deployment, &p.PrefillTPS, &p.StartupSeconds, &p.Slots, &at, &first, &p.Samples); err != nil {
+			if err := r.Scan(&p.Hardware, &p.Model, &p.Deployment, &p.PrefillTPS, &p.StartupSeconds, &p.Slots, &at, &first, &p.Samples, &p.StartupMeasured); err != nil {
 				return err
 			}
 			p.BenchmarkedAt, p.FirstAt = time.UnixMilli(at), time.UnixMilli(first)

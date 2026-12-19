@@ -333,7 +333,7 @@ func (s *Server) Build(ctx context.Context, now time.Time, name string, window t
 	}
 	measured := map[[2]string]bool{}
 	for _, p := range s.Book.All() {
-		measured[[2]string{p.Model, p.Deployment}] = true
+		measured[[2]string{p.Model, p.Deployment}] = measured[[2]string{p.Model, p.Deployment}] || p.StartupMeasured
 	}
 
 	for _, m := range s.Config.Models {

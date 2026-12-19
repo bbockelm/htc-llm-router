@@ -174,3 +174,35 @@ func TestUsageHistory(t *testing.T) {
 		t.Errorf("history begins at %v, want %v (%v)", at, t0, err)
 	}
 }
+
+// Startup times saved before they were flagged are taken as not measured.
+func TestUpgradeToStartupMeasured(t *testing.T) {
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "x.db")
+	all := migrations
+	migrations = all[:4]
+	s, err := Open(ctx, file)
+	migrations = all
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO profiles VALUES ('h', 'm', 'd', 500, 26000, 2, 1, 1, 9)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if s, err = Open(ctx, file); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	ps, err := s.Profiles(ctx)
+	if err != nil || len(ps) != 1 || ps[0].StartupMeasured || ps[0].StartupSeconds != 26000 {
+		t.Fatalf("%+v %v", ps, err)
+	}
+	ps[0].StartupMeasured, ps[0].StartupSeconds = true, 300
+	if err := s.SaveProfiles(ctx, ps); err != nil {
+		t.Fatal(err)
+	}
+	if ps, err = s.Profiles(ctx); err != nil || len(ps) != 1 || !ps[0].StartupMeasured || ps[0].StartupSeconds != 300 {
+		t.Errorf("after saving: %+v %v", ps, err)
+	}
+}

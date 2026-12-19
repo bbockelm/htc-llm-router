@@ -86,3 +86,26 @@ func TestObservingWithoutABenchmark(t *testing.T) {
 		t.Error("live traffic made up a profile")
 	}
 }
+
+// A saved profile whose startup was not measured uses the configured guess
+// until the first measurement, which replaces it; later ones are blended in.
+func TestStartupMeasured(t *testing.T) {
+	b := NewBook([]*config.Model{{Name: "m", Deployments: []*config.Deployment{
+		{Name: "vllm", Slots: 8, Expect: config.Expect{Startup: config.Duration(10 * time.Minute)}}}}}, nil)
+	b.Load([]Profile{{Key: spark, StartupSeconds: 26000, Slots: 8, Samples: 50}})
+	if got := b.Get(spark).StartupSeconds; !near(got, 600) {
+		t.Errorf("unmeasured startup %v, want the configured 600", got)
+	}
+	b.ObserveStartup(spark, 300*time.Second)
+	if p := b.Get(spark); !near(p.StartupSeconds, 300) || !p.StartupMeasured {
+		t.Errorf("after the first measurement: %v, measured %v; want 300, true", p.StartupSeconds, p.StartupMeasured)
+	}
+	b.ObserveStartup(spark, 400*time.Second)
+	if got := b.Get(spark).StartupSeconds; !near(got, 300+startupAlpha*100) {
+		t.Errorf("after the second: %v, want %v", got, 300+startupAlpha*100)
+	}
+	b.Load([]Profile{{Key: mini, StartupSeconds: 120, StartupMeasured: true}})
+	if got := b.Get(mini).StartupSeconds; !near(got, 120) {
+		t.Errorf("measured startup %v, want 120 kept", got)
+	}
+}
