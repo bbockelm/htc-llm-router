@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bbockelm/htc-llm-router/internal/fairshare"
 	"github.com/bbockelm/htc-llm-router/internal/kvhash"
 	"github.com/bbockelm/htc-llm-router/internal/perf"
 )
@@ -88,6 +89,7 @@ type Request struct {
 	enqueued    time.Time
 	cost        float64 // normalized GPU-seconds, estimated
 	charged     float64
+	counted     fairshare.Tokens
 	preemptions int
 	failures    int
 	exclude     map[string]exclusion // by worker

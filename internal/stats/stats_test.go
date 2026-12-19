@@ -25,6 +25,13 @@ import (
 // waiting for a machine.
 func fixture(t *testing.T, now time.Time) (*Server, fairshare.Ledgers) {
 	t.Helper()
+	return fixtureIn(t, now, filepath.Join(t.TempDir(), "router.db"))
+}
+
+// fixtureIn is a fixture with its state in this database file. It restores
+// the usage saved there, as the router does when it starts.
+func fixtureIn(t *testing.T, now time.Time, file string) (*Server, fairshare.Ledgers) {
+	t.Helper()
 	ms := []*config.Model{
 		{Name: "m", Description: "a model", MinWorkers: 0, MaxWorkers: 3, Deployments: []*config.Deployment{
 			{Name: "d", Slots: 4, MaxWorkers: 2, Hardware: "Test GPU",
@@ -36,8 +43,18 @@ func fixture(t *testing.T, now time.Time) (*Server, fairshare.Ledgers) {
 		Batch:              config.ClassLimits{MaxWait: config.Duration(time.Hour), MaxQueued: 10},
 		InteractiveReserve: new(0), MaxPreemptions: new(1),
 	}
+	st, err := store.Open(t.Context(), file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
 	book := perf.NewBook(ms, nil)
 	ledgers := fairshare.Ledgers{"m": fairshare.New(time.Hour, 1, map[string]float64{"b@example.edu": 2})}
+	saved, err := st.Usage(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledgers.Restore(saved)
 	sc := sched.New(ms, q, book, ledgers, func(string) sched.Outlook { return sched.Outlook{Growable: true} }, sched.Events{})
 	sc.AddWorker(&sched.Worker{ID: "w1", Key: perf.Key{Hardware: "Test GPU", Model: "m", Deployment: "d"}, Machine: "gpu1", Slots: 4, KVBlocks: 10})
 	members := []fleet.Member{
@@ -46,11 +63,6 @@ func fixture(t *testing.T, now time.Time) (*Server, fairshare.Ledgers) {
 			PrefillTPS: 5000, DecodeTPS: map[int]float64{1: 80, 2: 70, 4: 50}, BenchmarkedAt: now.Add(-50 * time.Minute)},
 		{ID: "w2", Job: "2.0", Model: "m", Deployment: "d", JobState: "idle", State: "waiting", SubmittedAt: now.Add(-time.Minute)},
 	}
-	st, err := store.Open(t.Context(), filepath.Join(t.TempDir(), "router.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
 	return &Server{
 		Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Metrics: metrics.New(), Store: st,
 		Members: func() []fleet.Member { return members },
@@ -167,6 +179,95 @@ func TestStats(t *testing.T) {
 		want := map[string]float64{"a@example.edu": 1, "b@example.edu": 2}[u.User]
 		if !near(u.GPUSeconds, 1800) || !near(u.Share, 0.5) || u.Weight != want || u.Model != "m" || u.RecentGPUs <= 0 {
 			t.Errorf("usage row %+v", u)
+		}
+	}
+}
+
+// Tokens per user follow the same window as GPU time, and survive a restart.
+func TestUsageTokens(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	file := filepath.Join(t.TempDir(), "router.db")
+	s, ledgers := fixtureIn(t, now, file)
+
+	// Before the window: a had used half an hour and some tokens; z had used
+	// more than z's account holds now, which therefore started again.
+	before := []fairshare.Entry{
+		{Model: "m", User: "a@example.edu", Total: 1800, Tokens: fairshare.Tokens{Prompt: 1000, Cached: 400, Output: 200}},
+		{Model: "m", User: "z@example.edu", Total: 500, Tokens: fairshare.Tokens{Prompt: 9000, Output: 900}},
+	}
+	if err := s.Store.RecordUsage(ctx, before, now.Add(-2*time.Hour), recordKeep); err != nil {
+		t.Fatal(err)
+	}
+	ledgers["m"].Charge("a@example.edu", 3600, now)
+	ledgers["m"].Count("a@example.edu", fairshare.Tokens{Prompt: 3000, Cached: 1000, Output: 600}, now)
+	ledgers["m"].Charge("z@example.edu", 100, now)
+	ledgers["m"].Count("z@example.edu", fairshare.Tokens{Prompt: 50, Output: 10}, now)
+	// c sends a request through the scheduler.
+	l, err := s.Sched.Acquire(ctx, &sched.Request{User: "c@example.edu", Model: "m", Class: sched.Interactive, PromptTokens: 1200, ExpectedOutput: 300})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Charge(1200, 200, 300)
+	l.Release(sched.Succeeded)
+
+	// The router stops and starts again.
+	if err := s.Store.SaveUsage(ctx, ledgers.Snapshot(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, _ = fixtureIn(t, now, file)
+
+	got, err := s.Build(ctx, now, "hour", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := map[string]UsageRow{}
+	for _, u := range got.Usage.Rows {
+		rows[u.User] = u
+	}
+	for user, want := range map[string]fairshare.Tokens{
+		"a@example.edu": {Prompt: 2000, Cached: 600, Output: 400},
+		"c@example.edu": {Prompt: 1200, Cached: 200, Output: 300},
+		"z@example.edu": {Prompt: 50, Output: 10},
+	} {
+		if u, ok := rows[user]; !ok || u.Tokens != want {
+			t.Errorf("%s: tokens %+v, want %+v", user, u.Tokens, want)
+		}
+	}
+	if a, c, z := rows["a@example.edu"], rows["c@example.edu"], rows["z@example.edu"]; !near(a.GPUSeconds, 1800) || c.GPUSeconds <= 0 || !near(z.GPUSeconds, 100) {
+		t.Errorf("GPU-seconds: a %g, c %g, z %g", a.GPUSeconds, c.GPUSeconds, z.GPUSeconds)
+	}
+
+	// The page's JSON names them.
+	b, err := json.Marshal(rows["a@example.edu"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{`"prompt_tokens":2000`, `"cached_tokens":600`, `"output_tokens":400`} {
+		if !strings.Contains(string(b), k) {
+			t.Errorf("row %s lacks %s", b, k)
+		}
+	}
+}
+
+func TestUsed(t *testing.T) {
+	tot := func(gpu float64, p, c, o int64) store.Totals {
+		return store.Totals{GPUSeconds: gpu, Tokens: fairshare.Tokens{Prompt: p, Cached: c, Output: o}}
+	}
+	for _, c := range []struct{ cur, base, want store.Totals }{
+		{tot(10, 100, 50, 20), tot(0, 0, 0, 0), tot(10, 100, 50, 20)},
+		{tot(10, 100, 50, 20), tot(4, 40, 10, 5), tot(6, 60, 40, 15)},
+		// Cached prompts cost nothing: tokens grow, GPU time does not.
+		{tot(4, 100, 70, 5), tot(4, 40, 10, 5), tot(0, 60, 60, 0)},
+		// Anything below the recorded total started again from nothing.
+		{tot(3, 100, 50, 20), tot(4, 40, 10, 5), tot(3, 100, 50, 20)},
+		{tot(10, 30, 5, 20), tot(4, 40, 10, 5), tot(10, 30, 5, 20)},
+	} {
+		if got := used(c.cur, c.base); got != c.want {
+			t.Errorf("used(%+v, %+v) = %+v, want %+v", c.cur, c.base, got, c.want)
 		}
 	}
 }

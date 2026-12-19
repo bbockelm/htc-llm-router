@@ -602,19 +602,25 @@ func (l *Lease) Area() (float64, time.Time) {
 	return l.Worker.area, now
 }
 
-// Charge brings the request's total charge up to the cost of this many tokens.
-// Tokens that were charged on an earlier attempt are not charged again.
-func (l *Lease) Charge(uncachedPrompt, output int) {
+// Charge brings the request's token counts up to these, and its total charge
+// up to their cost; prompt includes cached, which costs nothing. Tokens that
+// were counted and charged on an earlier attempt are not again.
+func (l *Lease) Charge(prompt, cached, output int) {
 	l.s.mu.Lock()
 	defer l.s.mu.Unlock()
-	total := l.s.book.Cost(l.req.Model, uncachedPrompt, output)
+	now := time.Now()
+	q := l.q
+	n := &l.req.counted
+	more := fairshare.Tokens{Prompt: max(int64(prompt)-n.Prompt, 0), Cached: max(int64(cached)-n.Cached, 0), Output: max(int64(output)-n.Output, 0)}
+	n.Prompt, n.Cached, n.Output = n.Prompt+more.Prompt, n.Cached+more.Cached, n.Output+more.Output
+	q.ledger.Count(l.req.User, more, now)
+
+	total := l.s.book.Cost(l.req.Model, max(prompt-cached, 0), output)
 	d := total - l.req.charged
 	if d <= 0 {
 		return
 	}
 	l.req.charged = total
-	now := time.Now()
-	q := l.q
 	q.ledger.Charge(l.req.User, d, now)
 	if !l.released {
 		r := min(d, l.reserved)

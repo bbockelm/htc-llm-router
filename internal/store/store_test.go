@@ -20,7 +20,7 @@ func TestRoundTrip(t *testing.T) {
 	at := time.UnixMilli(1765900000123)
 	p := perf.Profile{Key: perf.Key{Hardware: "h", Model: "m", Deployment: "d"}, PrefillTPS: 1.5, Decode: map[int]float64{1: 2, 4: 1},
 		StartupSeconds: 9, Slots: 4, BenchmarkedAt: at, FirstAt: at.Add(-time.Hour), Samples: 3}
-	u := fairshare.Entry{Model: "m", User: "a", Usage: 2, At: at, Total: 5}
+	u := fairshare.Entry{Model: "m", User: "a", Usage: 2, At: at, Total: 5, Tokens: fairshare.Tokens{Prompt: 7, Cached: 3, Output: 11}}
 	w := Worker{ID: "w", Model: "m", Deployment: "d", SecretHash: []byte{1}, JobID: "1.0", Endpoints: "{}", SubmittedAt: at}
 	for range 2 { // saving again replaces
 		if err := s.SaveProfiles(ctx, []perf.Profile{p}); err != nil {
@@ -87,6 +87,33 @@ func TestUpgrade(t *testing.T) {
 	}
 }
 
+// Usage saved before tokens were counted has none.
+func TestUpgradeToTokens(t *testing.T) {
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "x.db")
+	all := migrations
+	migrations = all[:3]
+	s, err := Open(ctx, file)
+	migrations = all
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO usage VALUES ('m', 'a', 1, 2, 3); INSERT INTO usage_history VALUES ('m', 'a', 2, 3)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	if s, err = Open(ctx, file); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if us, err := s.Usage(ctx); err != nil || !reflect.DeepEqual(us, []fairshare.Entry{{Model: "m", User: "a", Usage: 1, At: time.UnixMilli(2), Total: 3}}) {
+		t.Errorf("%+v %v", us, err)
+	}
+	if h, err := s.UsageAt(ctx, time.UnixMilli(2)); err != nil || !reflect.DeepEqual(h, map[UsageKey]Totals{{"m", "a"}: {GPUSeconds: 3}}) {
+		t.Errorf("%+v %v", h, err)
+	}
+}
+
 func TestUsageHistory(t *testing.T) {
 	ctx := t.Context()
 	s, err := Open(ctx, filepath.Join(t.TempDir(), "router.db"))
@@ -103,9 +130,10 @@ func TestUsageHistory(t *testing.T) {
 	if err := s.RecordUsage(ctx, nil, t0.Add(-time.Hour), 7*day); err != nil {
 		t.Fatal(err)
 	}
+	// a's output tokens are a hundred times its GPU-seconds.
 	record := func(at time.Time, a, b float64) {
 		t.Helper()
-		es := []fairshare.Entry{{Model: "m", User: "a", Total: a}, {Model: "m", User: "b", Total: b}}
+		es := []fairshare.Entry{{Model: "m", User: "a", Total: a, Tokens: fairshare.Tokens{Output: int64(a * 100)}}, {Model: "m", User: "b", Total: b}}
 		if err := s.RecordUsage(ctx, es, at, 7*day); err != nil {
 			t.Fatal(err)
 		}
@@ -114,14 +142,16 @@ func TestUsageHistory(t *testing.T) {
 	record(t0.Add(time.Hour), 2, 10) // b unchanged
 	record(t0.Add(8*day), 3, 10)     // a's first record is no longer needed
 
+	a := func(gpu float64) Totals { return Totals{gpu, fairshare.Tokens{Output: int64(gpu * 100)}} }
+	b := Totals{GPUSeconds: 10}
 	for _, c := range []struct {
 		at   time.Time
-		want map[UsageKey]float64
+		want map[UsageKey]Totals
 	}{
-		{t0.Add(30 * time.Minute), map[UsageKey]float64{{"m", "b"}: 10}},
-		{t0.Add(time.Hour), map[UsageKey]float64{{"m", "a"}: 2, {"m", "b"}: 10}},
-		{t0.Add(day), map[UsageKey]float64{{"m", "a"}: 2, {"m", "b"}: 10}},
-		{t0.Add(8 * day), map[UsageKey]float64{{"m", "a"}: 3, {"m", "b"}: 10}},
+		{t0.Add(30 * time.Minute), map[UsageKey]Totals{{"m", "b"}: b}},
+		{t0.Add(time.Hour), map[UsageKey]Totals{{"m", "a"}: a(2), {"m", "b"}: b}},
+		{t0.Add(day), map[UsageKey]Totals{{"m", "a"}: a(2), {"m", "b"}: b}},
+		{t0.Add(8 * day), map[UsageKey]Totals{{"m", "a"}: a(3), {"m", "b"}: b}},
 	} {
 		got, err := s.UsageAt(ctx, c.at)
 		if err != nil {
@@ -130,6 +160,15 @@ func TestUsageHistory(t *testing.T) {
 		if !reflect.DeepEqual(got, c.want) {
 			t.Errorf("at %v: %v, want %v", c.at.Sub(t0), got, c.want)
 		}
+	}
+	// Tokens that cost no GPU time are recorded too.
+	later := t0.Add(8*day + time.Hour)
+	cached := fairshare.Entry{Model: "m", User: "a", Total: 3, Tokens: fairshare.Tokens{Prompt: 50, Cached: 50, Output: 300}}
+	if err := s.RecordUsage(ctx, []fairshare.Entry{cached}, later, 7*day); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.UsageAt(ctx, later); err != nil || got[UsageKey{"m", "a"}] != (Totals{3, cached.Tokens}) {
+		t.Errorf("after cached tokens: %v %v", got, err)
 	}
 	if at, err := s.UsageSince(ctx); err != nil || !at.Equal(t0.Add(-time.Hour)) {
 		t.Errorf("history begins at %v, want %v (%v)", at, t0, err)

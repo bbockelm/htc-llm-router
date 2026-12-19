@@ -375,7 +375,7 @@ func (c *call) account(l *sched.Lease, u usage) {
 		u.prompt = c.req.PromptTokens
 	}
 	u.cached = max(u.prompt-uncached, 0)
-	l.Charge(uncached, u.output)
+	l.Charge(u.prompt, u.cached, u.output)
 	tokens := func(kind string, n int) {
 		c.s.Metrics.Tokens.WithLabelValues(c.model.Name, c.class.String(), kind).Add(float64(n))
 	}
@@ -403,7 +403,7 @@ func (c *call) relay(ctx context.Context, l *sched.Lease, r io.Reader, started t
 	defer func() {
 		// The client gets what it was sent, and pays for it, however this ends.
 		if err != nil && !c.hold && c.sent.tokens > 0 {
-			l.Charge(max(c.req.PromptTokens-l.CachedTokens, 0), c.sent.tokens)
+			l.Charge(c.req.PromptTokens, min(l.CachedTokens, c.req.PromptTokens), c.sent.tokens)
 		}
 	}()
 	for {
@@ -442,7 +442,7 @@ func (c *call) relay(ctx context.Context, l *sched.Lease, r io.Reader, started t
 				c.s.Metrics.TTFT.WithLabelValues(c.model.Name, c.class.String(), l.Worker.Key.Hardware).Observe(first.Sub(started).Seconds())
 			}
 			if tokens%chargeEvery == 0 && !c.hold {
-				l.Charge(0, prior+tokens)
+				l.Charge(0, 0, prior+tokens)
 			}
 		}
 

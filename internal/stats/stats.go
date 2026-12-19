@@ -234,10 +234,12 @@ type Worker struct {
 type UsageRow struct {
 	User  string `json:"user"`
 	Model string `json:"model"`
-	// GPUSeconds is in the window, and Share of the model's total in it.
+	// GPUSeconds and the tokens are in the window, and Share is of the
+	// model's GPU time in it.
 	GPUSeconds float64 `json:"gpu_seconds"`
-	Share      float64 `json:"share"`
-	Weight     float64 `json:"weight"`
+	fairshare.Tokens
+	Share  float64 `json:"share"`
+	Weight float64 `json:"weight"`
 	// RecentGPUs is the decayed average that orders users.
 	RecentGPUs float64 `json:"recent_gpus"`
 	// Received and Fair are GPU-seconds since the router started; Fair divides
@@ -248,7 +250,7 @@ type UsageRow struct {
 	Running  int     `json:"running"`
 }
 
-// Usage is GPU time per user since Since.
+// Usage is GPU time and tokens per user since Since.
 type Usage struct {
 	Since time.Time  `json:"since"`
 	Rows  []UsageRow `json:"rows"`
@@ -512,7 +514,7 @@ func (s *Server) workers(members []fleet.Member, stats map[string]sched.Stats) [
 	return out
 }
 
-// usage compares each user's total now with the one recorded at start.
+// usage compares each user's totals now with the ones recorded at start.
 func (s *Server) usage(ctx context.Context, start, now time.Time, stats map[string]sched.Stats) (Usage, error) {
 	since, err := s.Store.UsageSince(ctx)
 	if err != nil {
@@ -533,11 +535,8 @@ func (s *Server) usage(ctx context.Context, start, now time.Time, stats map[stri
 		first := len(out.Rows)
 		for _, u := range stats[m.Name].Users {
 			row := UsageRow{User: u.User, Model: m.Name, Weight: u.Weight, RecentGPUs: u.GPUs, Queued: u.Queued, Running: u.Running}
-			row.GPUSeconds = u.Total
-			// A total below the recorded one started again from nothing.
-			if b := base[store.UsageKey{Model: m.Name, User: u.User}]; b <= u.Total {
-				row.GPUSeconds -= b
-			}
+			d := used(store.Totals{GPUSeconds: u.Total, Tokens: u.Tokens}, base[store.UsageKey{Model: m.Name, User: u.User}])
+			row.GPUSeconds, row.Tokens = d.GPUSeconds, d.Tokens
 			for _, c := range u.Classes {
 				row.Received += c.Got
 				row.Fair += c.Fair
@@ -552,6 +551,16 @@ func (s *Server) usage(ctx context.Context, start, now time.Time, stats map[stri
 		}
 	}
 	return out, nil
+}
+
+// used is what was used between the totals b and cur. Totals below b's
+// started again from nothing.
+func used(cur, b store.Totals) store.Totals {
+	if cur.GPUSeconds < b.GPUSeconds || cur.Prompt < b.Prompt || cur.Cached < b.Cached || cur.Output < b.Output {
+		return cur
+	}
+	return store.Totals{GPUSeconds: cur.GPUSeconds - b.GPUSeconds, Tokens: fairshare.Tokens{
+		Prompt: cur.Prompt - b.Prompt, Cached: cur.Cached - b.Cached, Output: cur.Output - b.Output}}
 }
 
 // fillHardware names the hardware of a deployment that the configuration does

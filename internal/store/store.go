@@ -54,7 +54,13 @@ CREATE TABLE usage (
 CREATE TABLE usage_history (
 	model TEXT NOT NULL, user TEXT NOT NULL, at INTEGER NOT NULL, total REAL NOT NULL,
 	PRIMARY KEY (model, user, at)
-);`,
+);`, `
+ALTER TABLE usage ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_history ADD COLUMN prompt_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_history ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_history ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens or creates the database.
@@ -222,7 +228,8 @@ func (s *Store) SaveUsage(ctx context.Context, es []fairshare.Entry) error {
 			return err
 		}
 		for _, e := range es {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO usage VALUES (?,?,?,?,?)`, e.Model, e.User, e.Usage, e.At.UnixMilli(), e.Total); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO usage (model, user, usage, at, total, prompt_tokens, cached_tokens, output_tokens)
+				VALUES (?,?,?,?,?,?,?,?)`, e.Model, e.User, e.Usage, e.At.UnixMilli(), e.Total, e.Prompt, e.Cached, e.Output); err != nil {
 				return err
 			}
 		}
@@ -233,10 +240,10 @@ func (s *Store) SaveUsage(ctx context.Context, es []fairshare.Entry) error {
 // Usage returns the saved fairshare accounts.
 func (s *Store) Usage(ctx context.Context) ([]fairshare.Entry, error) {
 	var out []fairshare.Entry
-	err := s.each(ctx, `SELECT model, user, usage, at, total FROM usage`, func(r *sql.Rows) error {
+	err := s.each(ctx, `SELECT model, user, usage, at, total, prompt_tokens, cached_tokens, output_tokens FROM usage`, func(r *sql.Rows) error {
 		var e fairshare.Entry
 		var at int64
-		if err := r.Scan(&e.Model, &e.User, &e.Usage, &at, &e.Total); err != nil {
+		if err := r.Scan(&e.Model, &e.User, &e.Usage, &at, &e.Total, &e.Prompt, &e.Cached, &e.Output); err != nil {
 			return err
 		}
 		e.At = time.UnixMilli(at)
@@ -291,12 +298,18 @@ func (s *Store) Workers(ctx context.Context) ([]Worker, error) {
 // UsageKey names one user of one model.
 type UsageKey struct{ Model, User string }
 
+// Totals is what one user has used of one model since the account began.
+type Totals struct {
+	GPUSeconds float64
+	fairshare.Tokens
+}
+
 // recording is a record with no user, kept so that the history shows when
 // recording began even if nobody had used anything then.
 var recording = UsageKey{}
 
-// RecordUsage adds the users' total GPU-seconds to the usage history, for those
-// whose total differs from the last one recorded. Records are kept that tell
+// RecordUsage adds the users' total GPU-seconds and tokens to the usage
+// history, for those whose totals differ from the last ones recorded. Records are kept that tell
 // the totals at any time in the last keep.
 func (s *Store) RecordUsage(ctx context.Context, es []fairshare.Entry, now time.Time, keep time.Duration) error {
 	last, err := s.usageAt(ctx, now)
@@ -308,11 +321,11 @@ func (s *Store) RecordUsage(ctx context.Context, es []fairshare.Entry, now time.
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		for _, e := range es {
-			if v, ok := last[UsageKey{e.Model, e.User}]; ok && v == e.Total {
+			if v, ok := last[UsageKey{e.Model, e.User}]; ok && v == (Totals{e.Total, e.Tokens}) {
 				continue
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO usage_history VALUES (?,?,?,?)`,
-				e.Model, e.User, now.UnixMilli(), e.Total); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO usage_history (model, user, at, total, prompt_tokens, cached_tokens, output_tokens)
+				VALUES (?,?,?,?,?,?,?)`, e.Model, e.User, now.UnixMilli(), e.Total, e.Prompt, e.Cached, e.Output); err != nil {
 				return err
 			}
 		}
@@ -323,16 +336,16 @@ func (s *Store) RecordUsage(ctx context.Context, es []fairshare.Entry, now time.
 	})
 }
 
-// UsageAt returns each user's total GPU-seconds as last recorded at or before t.
-func (s *Store) UsageAt(ctx context.Context, t time.Time) (map[UsageKey]float64, error) {
+// UsageAt returns each user's totals as last recorded at or before t.
+func (s *Store) UsageAt(ctx context.Context, t time.Time) (map[UsageKey]Totals, error) {
 	out, err := s.usageAt(ctx, t)
 	delete(out, recording)
 	return out, err
 }
 
-func (s *Store) usageAt(ctx context.Context, t time.Time) (map[UsageKey]float64, error) {
-	out := map[UsageKey]float64{}
-	rows, err := s.db.QueryContext(ctx, `SELECT model, user, total FROM usage_history AS h WHERE at = (
+func (s *Store) usageAt(ctx context.Context, t time.Time) (map[UsageKey]Totals, error) {
+	out := map[UsageKey]Totals{}
+	rows, err := s.db.QueryContext(ctx, `SELECT model, user, total, prompt_tokens, cached_tokens, output_tokens FROM usage_history AS h WHERE at = (
 		SELECT max(at) FROM usage_history WHERE model = h.model AND user = h.user AND at <= ?)`, t.UnixMilli())
 	if err != nil {
 		return nil, err
@@ -340,8 +353,8 @@ func (s *Store) usageAt(ctx context.Context, t time.Time) (map[UsageKey]float64,
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var k UsageKey
-		var v float64
-		if err := rows.Scan(&k.Model, &k.User, &v); err != nil {
+		var v Totals
+		if err := rows.Scan(&k.Model, &k.User, &v.GPUSeconds, &v.Prompt, &v.Cached, &v.Output); err != nil {
 			return nil, err
 		}
 		out[k] = v

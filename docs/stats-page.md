@@ -47,10 +47,10 @@ measured, and its speed on real requests compared with the usual speed of its
 hardware.
 
 **Usage**: per user and model, GPU time in the time range and the share of the
-model's GPU time; weight; recent use, the decayed average that orders users;
-GPU time received since the router started compared with a fair share; running
-and waiting requests. The router counts GPU time per user, not requests or
-tokens.
+model's GPU time; prompt, cached prompt and output tokens in the time range;
+weight; recent use, the decayed average that orders users; GPU time received
+since the router started compared with a fair share; running and waiting
+requests. Only GPU time counts toward fair share.
 
 ## Data
 
@@ -60,6 +60,6 @@ Request counts and latencies come from the router's Prometheus series, sampled
 every 30 seconds and kept in memory: every 30 seconds for a day and every 10
 minutes for 8 days. They start again when the router restarts.
 
-GPU time per user comes from totals recorded in the state database every 5
-minutes and kept for 8 days, so the usage figures survive a restart and are
+GPU time and tokens per user come from totals recorded in the state database
+every 5 minutes and kept for 8 days, so the usage figures survive a restart and are
 accurate to about 5 minutes.
