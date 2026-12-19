@@ -80,6 +80,7 @@
 			<ul>
 				<li>GPU time is time on the model's reference GPU. A request costs the same on any GPU.</li>
 				<li><span class="meter"><span class="track"><span class="fill fill-sample"></span></span></span>Share: the user's part of the model's GPU time in the time range.</li>
+				<li>Tokens are in the time range. Prompt tokens include the cached ones, which the worker already held and which cost no GPU time.</li>
 				<li id="usage-how-recent">Recent use: average GPUs in use, counting older use less. Users with less recent use for their weight go first.</li>
 				<li>Received vs fair share: GPU time received since the router started, compared with an equal split by weight among the users with requests at each moment. 100% is a fair share.</li>
 			</ul>

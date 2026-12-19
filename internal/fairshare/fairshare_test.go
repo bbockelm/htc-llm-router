@@ -38,9 +38,29 @@ func TestRestore(t *testing.T) {
 	now := time.Unix(1e9, 0)
 	l := New(time.Hour, 1, nil)
 	l.Charge("a", 100, now)
+	l.Count("a", Tokens{Prompt: 30, Cached: 10, Output: 5}, now)
 	m := New(time.Hour, 1, nil)
 	m.Restore(l.Snapshot(now))
 	if p := m.Priority("a", 0, now.Add(time.Hour)); !near(p, 50) {
 		t.Errorf("after a restart an hour later: %v", p)
+	}
+	if e := m.Snapshot(now.Add(time.Hour))[0]; e.Tokens != (Tokens{Prompt: 30, Cached: 10, Output: 5}) || e.Total != 100 {
+		t.Errorf("after a restart: %+v", e)
+	}
+}
+
+// Tokens are totals for display; only GPU time orders users.
+func TestCountLeavesPriority(t *testing.T) {
+	now := time.Unix(1e9, 0)
+	l := New(time.Hour, 1, nil)
+	l.Count("a", Tokens{Prompt: 1000, Output: 1000}, now)
+	l.Count("a", Tokens{Output: 1}, now)
+	l.Count("b", Tokens{}, now)
+	if p := l.Priority("a", 0, now); p != 0 {
+		t.Errorf("priority %v after counting tokens", p)
+	}
+	es := l.Snapshot(now)
+	if len(es) != 1 || es[0].User != "a" || es[0].Tokens != (Tokens{Prompt: 1000, Output: 1001}) || es[0].Total != 0 {
+		t.Errorf("snapshot %+v", es)
 	}
 }

@@ -22,12 +22,21 @@ type Ledger struct {
 }
 
 type account struct {
-	usage float64 // decayed GPU-seconds, as of at
-	at    time.Time
-	total float64 // GPU-seconds, never decayed
+	usage  float64 // decayed GPU-seconds, as of at
+	at     time.Time
+	total  float64 // GPU-seconds, never decayed
+	tokens Tokens  // never decayed
 }
 
-// Entry is one user's state, for persistence and display.
+// Tokens counts tokens. Prompt includes Cached.
+type Tokens struct {
+	Prompt int64 `json:"prompt_tokens"`
+	Cached int64 `json:"cached_tokens"`
+	Output int64 `json:"output_tokens"`
+}
+
+// Entry is one user's state, for persistence and display. Total and Tokens
+// are since the account began.
 type Entry struct {
 	Model  string    `json:"-"`
 	User   string    `json:"user"`
@@ -36,6 +45,7 @@ type Entry struct {
 	Total  float64   `json:"total_gpu_seconds"`
 	GPUs   float64   `json:"average_gpus"`
 	Weight float64   `json:"weight"`
+	Tokens
 }
 
 // New returns an empty ledger.
@@ -81,6 +91,23 @@ func (l *Ledger) Charge(user string, gpuSeconds float64, now time.Time) {
 	a.usage += gpuSeconds
 }
 
+// Count adds to a user's token totals. They do not enter the user's priority.
+func (l *Ledger) Count(user string, t Tokens, now time.Time) {
+	if t == (Tokens{}) {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.users[user]
+	if a == nil {
+		a = &account{at: now}
+		l.users[user] = a
+	}
+	a.tokens.Prompt += t.Prompt
+	a.tokens.Cached += t.Cached
+	a.tokens.Output += t.Output
+}
+
 // Priority is the user's usage over their weight; pending GPU-seconds, already
 // committed but not yet charged, count in full. Lower goes first.
 func (l *Ledger) Priority(user string, pending float64, now time.Time) float64 {
@@ -112,7 +139,7 @@ func (l *Ledger) Snapshot(now time.Time) []Entry {
 			delete(l.users, u)
 			continue
 		}
-		out = append(out, Entry{User: u, Usage: v, At: now, Total: a.total, GPUs: v / l.tau, Weight: l.weight(u)})
+		out = append(out, Entry{User: u, Usage: v, At: now, Total: a.total, GPUs: v / l.tau, Weight: l.weight(u), Tokens: a.tokens})
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Usage != out[j].Usage {
@@ -128,7 +155,7 @@ func (l *Ledger) Restore(entries []Entry) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, e := range entries {
-		l.users[e.User] = &account{usage: e.Usage, at: e.At, total: e.Total}
+		l.users[e.User] = &account{usage: e.Usage, at: e.At, total: e.Total, tokens: e.Tokens}
 	}
 }
 

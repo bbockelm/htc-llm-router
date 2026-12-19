@@ -108,7 +108,7 @@ func TestFairshare(t *testing.T) {
 				case <-t.Context().Done():
 					return
 				}
-				l.Charge(0, 100)
+				l.Charge(0, 0, 100)
 				served[r.User]++
 				l.Release(Succeeded)
 			}
@@ -156,8 +156,8 @@ func TestModelsAreSeparate(t *testing.T) {
 		if batch.Context().Err() != nil {
 			t.Error("batch was pushed off by an interactive request for another model")
 		}
-		l.Charge(0, 1000)
-		batch.Charge(0, 100) // charged although nobody waits for m
+		l.Charge(0, 0, 1000)
+		batch.Charge(0, 0, 100) // charged although nobody waits for m
 		for model, want := range map[string]map[string]float64{"m": {"c": 1}, "other": {"a": 10}} {
 			for _, u := range f.Stats(model).Users {
 				if w, ok := want[u.User]; ok && math.Abs(u.Usage-w) > 0.01 {
@@ -217,7 +217,7 @@ func TestMeterIsPerClass(t *testing.T) {
 			case <-t.Context().Done():
 				return
 			}
-			l.Charge(0, 100)
+			l.Charge(0, 0, 100)
 			l.Release(Succeeded)
 		}
 		for range 20 {
@@ -412,17 +412,27 @@ func TestRetriesAreChargedOnce(t *testing.T) {
 		l, _ := f.Acquire(t.Context(), r)
 		go func() { _, _ = f.Acquire(t.Context(), req("other", Batch)) }() // contention
 		synctest.Wait()
-		l.Charge(0, 50)
+		// The prompt is all cached, so it costs nothing, but it counts.
+		l.Charge(200, 200, 50)
 		l.Release(Neutral)
 		// That freed slot went to the other user; take back a worker.
 		f.worker("w3", 1)
 		l, _ = f.Acquire(t.Context(), r)
 		go func() { _, _ = f.Acquire(t.Context(), req("other", Batch)) }()
 		synctest.Wait()
-		l.Charge(0, 50)
-		l.Charge(0, 100)
+		l.Charge(0, 0, 50)
+		l.Charge(200, 200, 100)
 		if got := f.ledger.Priority("a", 0, time.Now()); math.Abs(got-1) > 0.01 {
 			t.Errorf("charged %.2f GPU-seconds for 100 tokens, want 1", got)
+		}
+		var got fairshare.Tokens
+		for _, e := range f.ledger.Snapshot(time.Now()) {
+			if e.User == "a" {
+				got = e.Tokens
+			}
+		}
+		if want := (fairshare.Tokens{Prompt: 200, Cached: 200, Output: 100}); got != want {
+			t.Errorf("counted %+v, want %+v", got, want)
 		}
 	})
 }
