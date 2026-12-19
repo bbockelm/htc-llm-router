@@ -365,6 +365,28 @@ func TestFailedWorkerIsAvoidedThenQuarantined(t *testing.T) {
 	})
 }
 
+// A worker resumed after quarantine starts with its failures forgiven: one more
+// does not quarantine it again.
+func TestResumeForgivesFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setup(t, nil)
+		var bad []string
+		f.events.Quarantined = func(w string) { bad = append(bad, w) }
+		f.worker("w1", 4)
+		for range 3 {
+			l, _ := f.Acquire(t.Context(), req("a", Interactive))
+			l.Release(Failed)
+		}
+		f.Resume("w1")
+		time.Sleep(retryDelay)
+		l, _ := f.Acquire(t.Context(), req("b", Interactive))
+		l.Release(Failed)
+		if !slices.Equal(bad, []string{"w1"}) {
+			t.Fatalf("quarantined %v", bad)
+		}
+	})
+}
+
 // With one worker, a request that failed there waits for the worker to answer
 // something else, or for retryDelay, before it goes back.
 func TestFailedRequestWaitsBeforeTheSameWorker(t *testing.T) {

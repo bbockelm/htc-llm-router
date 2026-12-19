@@ -236,12 +236,12 @@ fixed addresses, the router needs neither `LLM_ROUTER_WORKER_LISTEN` nor
 LLM_ROUTER_MODELS = $(LLM_ROUTER_MODELS) gptoss
 LLM_MODEL_gptoss_NAME = gpt-oss-20b
 LLM_MODEL_gptoss_APIS = chat, completions, responses
-LLM_MODEL_gptoss_CONTEXT_LENGTH = 131072
+LLM_MODEL_gptoss_CONTEXT_LENGTH = 65536
 LLM_MODEL_gptoss_DEPLOYMENTS = k8s
 LLM_DEPLOYMENT_gptoss_k8s_URL = http://gpt-oss-20b.chtc.svc.cluster.local:80/v1
 LLM_DEPLOYMENT_gptoss_k8s_UPSTREAM_MODEL = openai/gpt-oss-20b
-LLM_DEPLOYMENT_gptoss_k8s_HARDWARE = NVIDIA A100-SXM4-80GB
-LLM_DEPLOYMENT_gptoss_k8s_SLOTS = 16
+LLM_DEPLOYMENT_gptoss_k8s_HARDWARE = NVIDIA A100 MIG 4g.20gb
+LLM_DEPLOYMENT_gptoss_k8s_SLOTS = 8
 
 # A cold model answers from it while it starts.
 LLM_MODEL_qwen_FALLBACK = gptoss

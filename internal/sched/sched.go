@@ -656,7 +656,8 @@ func (s *Scheduler) Drain(id string) {
 	}
 }
 
-// Resume puts a draining or quarantined worker back into service.
+// Resume puts a draining or quarantined worker back into service, with its
+// failures forgiven.
 func (s *Scheduler) Resume(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -664,7 +665,7 @@ func (s *Scheduler) Resume(id string) {
 		now := time.Now()
 		q := s.models[w.Key.Model]
 		q.touch(now)
-		w.state = Ready
+		w.state, w.failures = Ready, 0
 		s.dispatch(q, now)
 	}
 }
