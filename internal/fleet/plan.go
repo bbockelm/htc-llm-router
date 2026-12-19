@@ -17,6 +17,9 @@ type demand struct {
 	// model, and wanted says that was within the idle timeout.
 	fellBack time.Time
 	wanted   bool
+	// fixed is the speed of the deployments at fixed addresses in service,
+	// which are not in the supply.
+	fixed float64
 }
 
 // supply is one deployment's workers.
@@ -52,7 +55,7 @@ func required(c config.Scaling, d demand, capacity float64) float64 {
 
 // grow lists the deployments to add a worker to, in order of preference.
 func grow(c config.Scaling, minWorkers, maxWorkers int, d demand, deps []supply) []string {
-	total, capacity := 0, 0.0
+	total, capacity := 0, d.fixed
 	for _, s := range deps {
 		total += s.ready + s.pending - s.stuck
 		capacity += float64(s.ready+s.pending-s.stuck) * s.speed

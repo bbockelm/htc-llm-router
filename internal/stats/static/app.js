@@ -240,9 +240,10 @@
 			{ label: "Starting", value: (d) => d.workers.starting, num: true },
 			{ label: "Waiting for a machine", value: (d) => d.workers.idle, num: true },
 			{ label: "Being removed", value: (d) => d.workers.removing, num: true },
-			{ label: "Most workers", value: (d) => d.max_workers, num: true },
+			{ label: "Most workers", value: (d) => (d.fixed ? null : d.max_workers), num: true },
 			{ label: "Slots each", value: (d) => d.slots, num: true },
-			{ label: "Usual startup", value: (d) => d.usual_startup_seconds, text: (d) => secs(d.usual_startup_seconds) + (d.startup_measured ? "" : " (not measured yet)"), num: true },
+			{ label: "Usual startup", value: (d) => (d.fixed ? null : d.usual_startup_seconds),
+				text: (d) => (d.fixed ? "Fixed address" : secs(d.usual_startup_seconds) + (d.startup_measured ? "" : " (not measured yet)")), num: true },
 		], { search: $("deps-filter") });
 		t.workers = new Table($("workers-table"), [
 			{ label: "Worker", value: (w) => w.id },

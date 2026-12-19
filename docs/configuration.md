@@ -149,7 +149,7 @@ that are plain numbers in `$_CONDOR_MACHINE_AD` and `$_CONDOR_JOB_AD`.
 | `LLM_MODEL_<tag>_DESCRIPTION` | | |
 | `LLM_MODEL_<tag>_APIS` | `chat completions` | list of `chat`, `completions`, `responses`, `messages`, `embeddings` |
 | `LLM_MODEL_<tag>_CONTEXT_LENGTH` | 8192 | Tokens per request |
-| `LLM_MODEL_<tag>_MIN_WORKERS`, `_MAX_WORKERS` | 0, 1 | |
+| `LLM_MODEL_<tag>_MIN_WORKERS`, `_MAX_WORKERS` | 0, 1 | Workers in jobs; deployments at fixed addresses do not count |
 | `LLM_MODEL_<tag>_REFERENCE_HARDWARE` | the first benchmarked | Hardware whose speed prices the model |
 | `LLM_MODEL_<tag>_DEPLOYMENTS` | | list of deployment tags, most preferred first. New workers go to the first that can take one; surplus workers of the last go first |
 | `LLM_MODEL_<tag>_FALLBACK` | | list of model tags from `LLM_ROUTER_MODELS`. Models that may answer an interactive request for this one; see below |
@@ -203,3 +203,46 @@ shares.
 
 [examples/htc-llm-router.conf](../examples/htc-llm-router.conf) has two
 deployments of one model, one of them shared.
+
+### Fixed addresses
+
+A deployment with `URL` is a server that is always running, such as a vLLM
+service in a Kubernetes cluster. The router submits no jobs for it, never
+scales it and never removes it. It is one worker with `SLOTS` slots, and may be
+a model's only deployment, one of several, or a fallback.
+
+| Knob | Default | |
+|---|---|---|
+| `URL` | | Base of the server's OpenAI-compatible API: a request to `/v1/chat/completions` goes to `<URL>/chat/completions` |
+| `UPSTREAM_MODEL` | the model's `NAME` | The model name the server knows. Requests carry it in `model`; responses carry the model's `NAME` in its place |
+| `API_KEY_FILE` | | path. Bearer key the server wants |
+| `HARDWARE` | | Required. Hardware behind the server, for pricing and display |
+| `SLOTS` | 4 | Requests sent to the server at once |
+| `ENGINE_CONTINUATION`, `ENGINE_CACHE_SALT`, `ENGINE_KV_CACHE_TOKENS`, `EXPECT_PREFILL_TPS`, `EXPECT_DECODE_TPS` | | As above |
+
+The router asks for `<URL>/models` every 15 s. When it answers with 2xx and
+lists `UPSTREAM_MODEL`, the deployment is benchmarked as a new worker is and
+goes into service. After two failed checks in a row it takes no new requests,
+and requests for its model wait or fall back as for a model that is starting.
+Three failed requests in a row take it out of service until its next check.
+
+`PLATFORM`, `MAX_WORKERS`, `MODEL_URL`, `MODEL_PATH`, `REQUIREMENTS`,
+`SUBMIT`, `ENGINE_COMMAND`, `ENGINE_ENV`, `ENGINE_HEALTH`, `EXPECT_STARTUP` and
+`MAX_RUNTIME` are for jobs; setting one with `URL` is an error. With only
+fixed addresses, the router needs neither `LLM_ROUTER_WORKER_LISTEN` nor
+`CCB_ADDRESS`.
+
+```
+LLM_ROUTER_MODELS = $(LLM_ROUTER_MODELS) gptoss
+LLM_MODEL_gptoss_NAME = gpt-oss-20b
+LLM_MODEL_gptoss_APIS = chat, completions, responses
+LLM_MODEL_gptoss_CONTEXT_LENGTH = 131072
+LLM_MODEL_gptoss_DEPLOYMENTS = k8s
+LLM_DEPLOYMENT_gptoss_k8s_URL = http://gpt-oss-20b.chtc.svc.cluster.local:80/v1
+LLM_DEPLOYMENT_gptoss_k8s_UPSTREAM_MODEL = openai/gpt-oss-20b
+LLM_DEPLOYMENT_gptoss_k8s_HARDWARE = NVIDIA A100-SXM4-80GB
+LLM_DEPLOYMENT_gptoss_k8s_SLOTS = 16
+
+# A cold model answers from it while it starts.
+LLM_MODEL_qwen_FALLBACK = gptoss
+```

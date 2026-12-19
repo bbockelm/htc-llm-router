@@ -396,3 +396,23 @@ func TestFillHardware(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusFixed(t *testing.T) {
+	ready, quarantined := &sched.WorkerStat{State: "ready"}, &sched.WorkerStat{State: "quarantined"}
+	for _, x := range []struct {
+		m     fleet.Member
+		st    *sched.WorkerStat
+		phase string
+		want  string
+	}{
+		{fleet.Member{Fixed: true, State: "checking"}, nil, "unavailable", "Checking"},
+		{fleet.Member{Fixed: true, State: "unreachable"}, &sched.WorkerStat{State: "draining"}, "unavailable", "Not answering"},
+		{fleet.Member{Fixed: true, State: "measuring"}, nil, "unavailable", "Measuring speed"},
+		{fleet.Member{Fixed: true, State: "ready", InService: true}, ready, "in_service", "In service"},
+		{fleet.Member{Fixed: true, State: "ready", InService: true}, quarantined, "in_service", "Failing requests"},
+	} {
+		if got := status(x.m, x.st); got != x.want || x.m.Phase() != x.phase || x.m.Pending() {
+			t.Errorf("%+v: %q, phase %s, pending %v", x.m, got, x.m.Phase(), x.m.Pending())
+		}
+	}
+}

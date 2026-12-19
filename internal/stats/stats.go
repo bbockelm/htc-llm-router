@@ -204,6 +204,8 @@ type Deployment struct {
 	MaxWorkers int            `json:"max_workers"`
 	Slots      int            `json:"slots"`
 	Workers    map[string]int `json:"workers"`
+	// Fixed marks a deployment at a fixed address, which runs no jobs.
+	Fixed bool `json:"fixed,omitempty"`
 	// StartupSeconds is the usual time from job start to ready, measured or,
 	// before any worker has started, configured.
 	StartupSeconds  float64 `json:"usual_startup_seconds"`
@@ -368,7 +370,7 @@ func (s *Server) Build(ctx context.Context, now time.Time, name string, window t
 		for _, d := range m.Deployments {
 			p := s.Book.ForDeployment(m.Name, d.Name)
 			out.Deployments = append(out.Deployments, Deployment{Model: m.Name, Name: d.Name, Hardware: d.Hardware,
-				MaxWorkers: d.MaxWorkers, Slots: d.Slots, Workers: count(m.Name, d.Name),
+				MaxWorkers: d.MaxWorkers, Slots: d.Slots, Workers: count(m.Name, d.Name), Fixed: d.Fixed(),
 				StartupSeconds: p.StartupSeconds, StartupMeasured: measured[[2]string{m.Name, d.Name}]})
 		}
 	}
@@ -460,6 +462,12 @@ func status(m fleet.Member, st *sched.WorkerStat) string {
 	switch {
 	case m.Phase() == "removing":
 		return "Being removed"
+	case m.Fixed && m.State == "measuring":
+		return "Measuring speed"
+	case m.Fixed && m.State == "checking":
+		return "Checking"
+	case m.Fixed && !m.InService:
+		return "Not answering"
 	case m.InService && st != nil && st.State == sched.Draining.String():
 		return "Finishing its requests"
 	case m.InService && st != nil && st.State == sched.Quarantined.String():
