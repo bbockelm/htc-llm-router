@@ -54,6 +54,11 @@ type Fleet struct {
 	kick        chan struct{}
 	quarantined chan string
 
+	// fellBack is when a request for each model was last given to another.
+	// Its lock is taken under the scheduler's.
+	fbMu     sync.Mutex
+	fellBack map[string]time.Time
+
 	mu      sync.Mutex
 	workers map[string]*member
 	deps    map[string]*depState // "model/deployment"
@@ -99,6 +104,7 @@ func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, 
 		kick: make(chan struct{}, 1), quarantined: make(chan string, 64),
 		workers: map[string]*member{}, deps: map[string]*depState{},
 		surplus: map[string]time.Time{}, strikes: map[string][]time.Time{},
+		fellBack: map[string]time.Time{},
 	}
 	ws, err := st.Workers(ctx)
 	if err != nil {
@@ -120,6 +126,16 @@ func (f *Fleet) Quarantine(worker string) {
 	case f.quarantined <- worker:
 	default:
 	}
+}
+
+// FellBack is called by the scheduler, which holds its lock, when a request
+// for one model was given to another. The model asked for counts as wanted, and
+// as used, as if it had served the request.
+func (f *Fleet) FellBack(from, _ string) {
+	f.fbMu.Lock()
+	f.fellBack[from] = time.Now()
+	f.fbMu.Unlock()
+	f.Kick()
 }
 
 // Kick runs the scaler now instead of at its next interval.
@@ -663,6 +679,10 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 		interactiveQueue: st.QueuedWork[sched.Interactive], batchQueue: st.QueuedWork[sched.Batch],
 		interactiveCount: st.Queued[sched.Interactive], batchCount: st.Queued[sched.Batch],
 	}
+	f.fbMu.Lock()
+	d.fellBack = f.fellBack[m.Name]
+	f.fbMu.Unlock()
+	d.wanted = !d.fellBack.IsZero() && now.Sub(d.fellBack) < f.cfg.Scaling.IdleTimeout.D()
 	capacity := 0.0
 	var ready []sched.WorkerStat
 	for _, w := range st.Workers {
@@ -683,7 +703,7 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	f.mu.Unlock()
 
 	priority := 0
-	if d.interactiveCount > 0 {
+	if d.interactiveCount > 0 || d.wanted {
 		priority = 10
 	}
 	for _, name := range add {
@@ -811,6 +831,9 @@ func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sche
 	if !ok {
 		f.surplus[m.Name] = now
 		return
+	}
+	if d.fellBack.After(since) {
+		since = d.fellBack
 	}
 	if now.Sub(since) < f.cfg.Scaling.IdleTimeout.D() {
 		return

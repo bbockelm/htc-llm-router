@@ -37,10 +37,13 @@ type Scheduler struct {
 	events  Events
 	models  map[string]*queue
 	workers map[string]*Worker
+	// due are the requests that may fall back now.
+	due map[*Request]struct{}
 }
 
 // queue is one model. Models share nothing, fairshare included.
 type queue struct {
+	name    string
 	waiting map[Class]map[string][]*Request // per user, oldest first
 	workers map[string]*Worker
 	rate    map[Class]*rate
@@ -140,9 +143,10 @@ func New(models []*config.Model, cfg config.Queue, book *perf.Book, ledgers fair
 		cfg: cfg, book: book, outlook: outlook, events: ev,
 		models:  map[string]*queue{},
 		workers: map[string]*Worker{},
+		due:     map[*Request]struct{}{},
 	}
 	for _, m := range models {
-		q := &queue{waiting: map[Class]map[string][]*Request{}, workers: map[string]*Worker{}, rate: map[Class]*rate{},
+		q := &queue{name: m.Name, waiting: map[Class]map[string][]*Request{}, workers: map[string]*Worker{}, rate: map[Class]*rate{},
 			ledger: ledgers[m.Name], meters: map[Class]*fairshare.Meter{},
 			pending: map[string]float64{}, count: map[string]int{}, waits: map[string]map[Class]*waits{},
 			load: Load{Busy: map[Class]float64{}, Waiting: map[Class]float64{}}, loadAt: time.Now()}
@@ -196,6 +200,7 @@ func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 	}
 	r.grant = make(chan *Lease, 1)
 	q.enqueue(r)
+	mayFallBack := r.Class == Interactive && len(r.Fallbacks) > 0 && !r.started
 	s.dispatch(q, now)
 	s.mu.Unlock()
 
@@ -212,6 +217,12 @@ func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 		defer t.Stop()
 		retry = t.C
 	}
+	var fallback <-chan time.Time
+	if mayFallBack {
+		t := time.NewTimer(time.Until(r.enqueued.Add(r.FallbackAfter)))
+		defer t.Stop()
+		fallback = t.C
+	}
 	err := ErrTimeout
 wait:
 	for {
@@ -227,10 +238,20 @@ wait:
 			s.mu.Lock()
 			s.dispatch(q, time.Now())
 			s.mu.Unlock()
+		case <-fallback:
+			fallback = nil
+			s.mu.Lock()
+			if q.queued(r) {
+				r.due = true
+				s.due[r] = struct{}{}
+				s.fallBack(r, time.Now())
+			}
+			s.mu.Unlock()
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	delete(s.due, r)
 	q.touch(time.Now())
 	select {
 	case l := <-r.grant: // granted while giving up
@@ -250,6 +271,10 @@ func (q *queue) enqueue(r *Request) {
 	q.waiting[r.Class][r.User] = slices.Insert(l, i, r)
 	q.count[r.User]++
 	q.total++
+}
+
+func (q *queue) queued(r *Request) bool {
+	return slices.Contains(q.waiting[r.Class][r.User], r)
 }
 
 func (q *queue) dequeue(r *Request) {
@@ -374,6 +399,74 @@ func (s *Scheduler) dispatch(q *queue, now time.Time) {
 		}
 	}
 	s.preempt(q, now)
+	s.fallBacks(q, now)
+}
+
+// fallBacks looks again at the requests that may fall back, after a change to
+// q: the model they asked for, or one they may fall back to. The oldest go
+// first.
+func (s *Scheduler) fallBacks(q *queue, now time.Time) {
+	if len(s.due) == 0 {
+		return
+	}
+	var rs []*Request
+	for r := range s.due {
+		if r.Model == q.name || slices.ContainsFunc(r.Fallbacks, func(a Alternative) bool { return a.Model == q.name }) {
+			rs = append(rs, r)
+		}
+	}
+	sort.Slice(rs, func(i, j int) bool {
+		if !rs[i].enqueued.Equal(rs[j].enqueued) {
+			return rs[i].enqueued.Before(rs[j].enqueued)
+		}
+		return rs[i].ID < rs[j].ID
+	})
+	for _, r := range rs {
+		s.fallBack(r, now)
+	}
+}
+
+// fallBack gives a waiting request to the first of its fallbacks with a free
+// slot, if the model it asked for has no ready worker. A model whose workers
+// are all busy is only a queue to wait in.
+func (s *Scheduler) fallBack(r *Request, now time.Time) {
+	from := s.models[r.Model]
+	if !r.due || from == nil || !from.queued(r) {
+		return
+	}
+	for _, w := range from.workers {
+		if w.state == Ready {
+			return
+		}
+	}
+	for _, a := range r.Fallbacks {
+		to := s.models[a.Model]
+		if to == nil {
+			continue
+		}
+		var open []*Worker
+		for _, w := range to.workers {
+			if s.freeSlots(w, r.Class) > 0 && !r.avoids(w, now) {
+				open = append(open, w)
+			}
+		}
+		if len(open) == 0 {
+			continue
+		}
+		from.touch(now)
+		from.dequeue(r)
+		to.touch(now)
+		r.fellBackFrom, r.Fallbacks = r.Model, nil
+		r.Model, r.Prefix, r.PromptTokens, r.ExpectedOutput = a.Model, a.Prefix, a.PromptTokens, a.ExpectedOutput
+		r.cost = s.book.Cost(r.Model, s.uncached(to, r), r.ExpectedOutput)
+		to.rate[r.Class].add(r.cost, now)
+		w, cached := s.place(r, open, now)
+		s.start(to, r, w, cached, now)
+		if s.events.FellBack != nil {
+			s.events.FellBack(r.fellBackFrom, r.Model)
+		}
+		return
+	}
 }
 
 func (s *Scheduler) dispatchOne(q *queue, c Class, now time.Time) bool {
@@ -460,6 +553,7 @@ func (s *Scheduler) place(r *Request, open []*Worker, now time.Time) (best *Work
 }
 
 func (s *Scheduler) start(q *queue, r *Request, w *Worker, cached int, now time.Time) {
+	delete(s.due, r)
 	w.touch(now)
 	l := &Lease{
 		Worker: w, CachedTokens: cached, Waited: now.Sub(r.enqueued),
@@ -554,8 +648,11 @@ func (s *Scheduler) Drain(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if w := s.workers[id]; w != nil && w.state == Ready {
-		s.models[w.Key.Model].touch(time.Now())
+		now := time.Now()
+		q := s.models[w.Key.Model]
+		q.touch(now)
 		w.state = Draining
+		s.fallBacks(q, now)
 	}
 }
 
@@ -568,13 +665,16 @@ func (s *Scheduler) RemoveWorker(id string) {
 	if w == nil {
 		return
 	}
-	s.models[w.Key.Model].touch(time.Now())
+	now := time.Now()
+	q := s.models[w.Key.Model]
+	q.touch(now)
 	w.state = Draining
 	delete(s.workers, id)
-	delete(s.models[w.Key.Model].workers, id)
+	delete(q.workers, id)
 	for l := range w.inflight {
 		l.cancel(ErrWorkerLost)
 	}
+	s.fallBacks(q, now)
 }
 
 // Context ends when the lease is taken away; context.Cause says why.

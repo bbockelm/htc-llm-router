@@ -145,6 +145,7 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 		Preempted:   func(m string) { met.Preemptions.WithLabelValues(m).Inc() },
 		Throttled:   func(m string, c sched.Class) { met.Throttled.WithLabelValues(m, c.String()).Inc() },
 		Quarantined: fl.Quarantine,
+		FellBack:    fl.FellBack,
 	})
 	ts, err := tunnel.NewServer(filepath.Join(cfg.StateDir, "worker-key.pem"), log, fl.Authorize, fl.Handle)
 	if err != nil {

@@ -16,6 +16,7 @@ type Metrics struct {
 	Retries     *prometheus.CounterVec
 	Resumes     *prometheus.CounterVec
 	Preemptions *prometheus.CounterVec
+	Fallbacks   *prometheus.CounterVec
 	QueueWait   *prometheus.HistogramVec
 	TTFT        *prometheus.HistogramVec
 	Duration    *prometheus.HistogramVec
@@ -54,6 +55,7 @@ func New() *Metrics {
 		Retries:     counter("retries_total", "Attempts abandoned and tried again on another worker.", "model", "reason"),
 		Resumes:     counter("resumed_streams_total", "Streams continued on another worker after some output.", "model", "result"),
 		Preemptions: counter("preemptions_total", "Batch requests pushed off a worker by interactive ones.", "model"),
+		Fallbacks:   counter("fallbacks_total", "Requests answered by another model than the one asked for.", "from", "to"),
 		QueueWait:   hist("queue_wait_seconds", "Time from arrival to the first worker.", secs, "model", "class"),
 		TTFT:        hist("time_to_first_token_seconds", "Time from a worker being assigned to its first output, for streams.", secs, "model", "class", "hardware"),
 		Duration:    hist("request_duration_seconds", "Time from arrival to the last byte.", secs, "model", "class"),

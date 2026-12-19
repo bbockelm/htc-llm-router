@@ -152,6 +152,27 @@ that are plain numbers in `$_CONDOR_MACHINE_AD` and `$_CONDOR_JOB_AD`.
 | `LLM_MODEL_<tag>_MIN_WORKERS`, `_MAX_WORKERS` | 0, 1 | |
 | `LLM_MODEL_<tag>_REFERENCE_HARDWARE` | the first benchmarked | Hardware whose speed prices the model |
 | `LLM_MODEL_<tag>_DEPLOYMENTS` | | list of deployment tags, most preferred first. New workers go to the first that can take one; surplus workers of the last go first |
+| `LLM_MODEL_<tag>_FALLBACK` | | list of model tags from `LLM_ROUTER_MODELS`. Models that may answer an interactive request for this one; see below |
+| `LLM_MODEL_<tag>_FALLBACK_AFTER` | 60 | seconds. How long an interactive request waits before it may fall back |
+
+### Fallback
+
+An interactive request for a model with `FALLBACK` falls back once it has
+waited `FALLBACK_AFTER` and the model has no ready worker. It goes to the first
+model in the list with a free slot that supports the request's API and whose
+context holds the prompt. If none has, it waits, and goes to whichever of the
+model it asked for and its fallbacks can take it first. A ready model whose
+workers are all busy is waited for.
+
+Only `/v1/chat/completions`, `/v1/messages` and `/v1/responses` requests fall
+back; a `/v1/responses` request with `previous_response_id` or `conversation`
+does not. Batch requests do not. A request falls back at most once, and not
+after its first attempt has started; the fallback model's own `FALLBACK` does
+not apply.
+
+The model that answers is charged, and counts the request in its metrics. The
+model asked for keeps starting, and its idle timeout counts from the last
+request that fell back. `htc_llm_fallbacks_total{from, to}` counts fallbacks.
 
 ## Deployments
 

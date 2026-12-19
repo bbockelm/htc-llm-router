@@ -226,7 +226,9 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
 		return
 	}
 	b.set("model", m.Name)
-	code = s.run(w, r, newCall(s, api, user, cl, m, b))
+	c := newCall(s, api, user, cl, m, b)
+	code = s.run(w, r, c)
+	model = c.model.Name
 }
 
 // availability is the state of a model, for clients that want to choose one

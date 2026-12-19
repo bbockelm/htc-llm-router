@@ -85,6 +85,12 @@ type Request struct {
 	// PromptTokens is an estimate. ExpectedOutput is the usual for the class.
 	PromptTokens   int
 	ExpectedOutput int
+	// Fallbacks may answer an interactive request instead of Model once it
+	// has waited FallbackAfter while Model has no ready worker: the first
+	// that has a free slot. A request falls back at most once, and only
+	// before its first attempt.
+	Fallbacks     []Alternative
+	FallbackAfter time.Duration
 
 	enqueued    time.Time
 	cost        float64 // normalized GPU-seconds, estimated
@@ -96,7 +102,22 @@ type Request struct {
 	grant       chan *Lease
 	resubmitted bool
 	started     bool
+	// due says the request has waited FallbackAfter.
+	due          bool
+	fellBackFrom string
 }
+
+// Alternative is a model that may answer a request, with the request's
+// figures for that model.
+type Alternative struct {
+	Model          string
+	Prefix         []uint64
+	PromptTokens   int
+	ExpectedOutput int
+}
+
+// FellBackFrom is the model the request asked for, if another one took it.
+func (r *Request) FellBackFrom() string { return r.fellBackFrom }
 
 // exclusion is when a request failed on a worker, and how many requests the
 // worker had answered by then.
@@ -167,6 +188,8 @@ type Events struct {
 	Preempted   func(model string)
 	Quarantined func(worker string)
 	Throttled   func(model string, c Class)
+	// FellBack is a request for one model given to another.
+	FellBack func(from, to string)
 }
 
 // Lease is a request's right to use a worker.

@@ -138,3 +138,45 @@ LLM_ROUTER_UPDATE_INTERVAL = 60
 		t.Errorf("%q", c.Warnings)
 	}
 }
+
+const twoModels = small + `
+LLM_ROUTER_MODELS = m small tiny
+LLM_MODEL_small_NAME = small-chat
+LLM_MODEL_small_DEPLOYMENTS = d
+LLM_MODEL_tiny_DEPLOYMENTS = d
+LLM_DEPLOYMENT_d_ENGINE_COMMAND = x
+`
+
+func TestFallback(t *testing.T) {
+	c, err := load(t, twoModels+`
+LLM_MODEL_m_FALLBACK = TINY, small
+LLM_MODEL_m_FALLBACK_AFTER = 90s
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, s := c.Model("m"), c.Model("small-chat")
+	if len(m.Fallbacks) != 2 || m.Fallbacks[0] != c.Model("tiny") || m.Fallbacks[1] != s || m.FallbackAfter.D() != 90*time.Second {
+		t.Errorf("m: %+v", m)
+	}
+	if len(s.Fallbacks) != 0 || s.FallbackAfter.D() != time.Minute {
+		t.Errorf("small: %+v", s)
+	}
+	c, err = load(t, twoModels+"LLM_MODEL_m_FALLBACK = small\nLLM_MODEL_m_FALLBACK_AFTER = 0\n")
+	if err != nil || c.Model("m").FallbackAfter.D() != 0 {
+		t.Errorf("FALLBACK_AFTER = 0: %v", err)
+	}
+
+	for _, x := range []struct{ extra, want string }{
+		{"LLM_MODEL_m_FALLBACK = small-chat", `"small-chat" is not a model tag`},
+		{"LLM_MODEL_m_FALLBACK = big", `"big" is not a model tag`},
+		{"LLM_MODEL_m_FALLBACK = small m", "cannot fall back to itself"},
+		{"LLM_MODEL_m_FALLBACK = small SMALL", "lists SMALL twice"},
+		{"LLM_MODEL_m_FALLBACK = small\nLLM_MODEL_m_FALLBACK_AFTER = soon", "LLM_MODEL_m_FALLBACK_AFTER = soon"},
+	} {
+		_, err := load(t, twoModels+x.extra+"\n")
+		if err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v", x.extra, err)
+		}
+	}
+}

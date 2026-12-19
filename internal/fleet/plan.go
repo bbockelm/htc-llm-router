@@ -13,6 +13,10 @@ type demand struct {
 	interactiveCount, batchCount int
 	inflight                     int
 	startup                      time.Duration // for a new worker
+	// fellBack is when a request for the model was last given to another
+	// model, and wanted says that was within the idle timeout.
+	fellBack time.Time
+	wanted   bool
 }
 
 // supply is one deployment's workers.
@@ -54,7 +58,7 @@ func grow(c config.Scaling, minWorkers, maxWorkers int, d demand, deps []supply)
 		capacity += float64(s.ready+s.pending-s.stuck) * s.speed
 	}
 	need := required(c, d, capacity)
-	wanted := d.interactiveCount+d.batchCount > 0
+	wanted := d.interactiveCount+d.batchCount > 0 || d.wanted
 	deps = append([]supply(nil), deps...)
 	var add []string
 	for total < maxWorkers && (total < minWorkers || capacity+negligible < need || (total == 0 && wanted)) {
