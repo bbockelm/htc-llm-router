@@ -11,10 +11,11 @@
 		if (v === null || v === undefined || !isFinite(v)) return "—";
 		return v.toLocaleString(undefined, { maximumFractionDigits: digits === undefined ? 1 : digits });
 	}
-	// sig keeps two significant digits of small numbers.
+	// sig keeps two significant digits of small numbers, down to 0.001.
 	function sig(v) {
 		if (v === null || v === undefined || !isFinite(v)) return "—";
 		if (v === 0 || Math.abs(v) >= 1) return num(v, 2);
+		if (Math.abs(v) < 0.001) return (v < 0 ? "> −" : "< ") + num(0.001, 3);
 		return v.toLocaleString(undefined, { maximumSignificantDigits: 2 });
 	}
 	function compact(v) {
@@ -54,7 +55,7 @@
 
 	// --- tables: every column sorts, the filters above narrow the rows ---
 
-	// columns: [{label, value(row), text(row)?, cell(row)?, num?}]
+	// columns: [{label, value(row), text(row)?, cell(row)?, num?, wrap?}]
 	function Table(container, columns, opts) {
 		this.container = container;
 		this.columns = columns;
@@ -109,6 +110,7 @@
 			for (const col of cols) {
 				const td = tr.insertCell();
 				if (col.num) td.className = "num";
+				else if (col.wrap) td.className = "wrap";
 				if (col.cell) td.appendChild(col.cell(r));
 				else td.textContent = this.text(col, r);
 			}
@@ -164,6 +166,8 @@
 		for (const g of [0, 0.5, 1]) {
 			const gy = y(ymax * g);
 			s.appendChild(svg("line", { x1: L, x2: W - R, y1: gy, y2: gy, class: g === 0 ? "axis" : "grid" }));
+			// A midpoint that rounds to an end, as 0.5 of a count of 1 does, is left unlabelled.
+			if (g === 0.5 && (fmt(ymax * g) === fmt(0) || fmt(ymax * g) === fmt(ymax))) continue;
 			const t = svg("text", { x: L - 4, y: gy + 3, "text-anchor": "end" });
 			t.textContent = fmt(ymax * g);
 			s.appendChild(t);
@@ -348,7 +352,7 @@
 		t.deps = new Table($("deps-table"), [
 			{ label: "Model", value: (d) => d.model },
 			{ label: "Deployment", value: (d) => d.name },
-			{ label: "Hardware", value: (d) => d.hardware || null },
+			{ label: "Hardware", value: (d) => d.hardware || null, wrap: true },
 			{ label: "In service", value: (d) => d.workers.in_service, num: true },
 			{ label: "Starting", value: (d) => d.workers.starting, num: true },
 			{ label: "Waiting for a machine", value: (d) => d.workers.idle, num: true },
@@ -363,7 +367,7 @@
 			{ label: "Model", value: (w) => w.model },
 			{ label: "Deployment", value: (w) => w.deployment },
 			{ label: "Machine", value: (w) => w.machine || null },
-			{ label: "Hardware", value: (w) => w.hardware || null },
+			{ label: "Hardware", value: (w) => w.hardware || null, wrap: true },
 			{ label: "Status", value: (w) => w.status, cell: (w) => status(w.status) },
 			{ label: "In service since", value: (w) => w.in_service_since || null, text: (w) => when(w.in_service_since) },
 			{ label: "Slots", value: (w) => w.slots, num: true },

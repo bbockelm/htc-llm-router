@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -364,6 +365,7 @@ func (s *Server) Build(ctx context.Context, now time.Time, name string, window t
 		}
 	}
 	out.Workers = s.workers(members, stats)
+	fillHardware(out.Deployments, out.Workers)
 
 	u, err := s.usage(ctx, start, now, stats)
 	if err != nil {
@@ -550,4 +552,22 @@ func (s *Server) usage(ctx context.Context, start, now time.Time, stats map[stri
 		}
 	}
 	return out, nil
+}
+
+// fillHardware names the hardware of a deployment that the configuration does
+// not name after what its workers report, in order of first appearance.
+func fillHardware(deps []Deployment, workers []Worker) {
+	for i := range deps {
+		d := &deps[i]
+		if d.Hardware != "" {
+			continue
+		}
+		var seen []string
+		for _, w := range workers {
+			if w.Model == d.Model && w.Deployment == d.Name && w.Hardware != "" && !slices.Contains(seen, w.Hardware) {
+				seen = append(seen, w.Hardware)
+			}
+		}
+		d.Hardware = strings.Join(seen, ", ")
+	}
 }

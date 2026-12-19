@@ -271,3 +271,26 @@ func TestRing(t *testing.T) {
 		t.Error("a sample from before the first")
 	}
 }
+
+func TestFillHardware(t *testing.T) {
+	deps := []Deployment{
+		{Model: "m", Name: "set", Hardware: "Configured GPU"},
+		{Model: "m", Name: "lab"},
+		{Model: "m", Name: "none"},
+		{Model: "other", Name: "lab"},
+	}
+	workers := []Worker{
+		{Model: "m", Deployment: "set", Hardware: "Reported GPU"},
+		{Model: "m", Deployment: "lab", Hardware: "A100"},
+		{Model: "m", Deployment: "lab", Hardware: "H100"},
+		{Model: "m", Deployment: "lab", Hardware: "A100"},
+		{Model: "m", Deployment: "lab"},
+		{Model: "other", Deployment: "lab", Hardware: "L40S"},
+	}
+	fillHardware(deps, workers)
+	for i, want := range []string{"Configured GPU", "A100, H100", "", "L40S"} {
+		if deps[i].Hardware != want {
+			t.Errorf("%s/%s: hardware %q, want %q", deps[i].Model, deps[i].Name, deps[i].Hardware, want)
+		}
+	}
+}
