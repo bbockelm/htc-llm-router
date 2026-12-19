@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -553,5 +554,25 @@ func TestPublicPaths(t *testing.T) {
 		if resp.StatusCode == http.StatusOK || strings.Contains(body, "htc_llm_") || strings.Contains(body, "ADMIN STATUS") || strings.Contains(body, `"workers"`) {
 			t.Errorf("%s: status %d, body %.60q", path, resp.StatusCode, body)
 		}
+	}
+}
+
+func TestPublicHardware(t *testing.T) {
+	for in, want := range map[string]string{
+		"linux/amd64":         "CPU only",
+		"linux/arm64":         "CPU only",
+		"NVIDIA GB10":         "NVIDIA GB10",
+		"2x NVIDIA H100 80GB": "2x NVIDIA H100 80GB",
+		"Apple M2 Max 64GB":   "Apple M2 Max 64GB",
+		"":                    "",
+	} {
+		if got := publicHardware(in); got != want {
+			t.Errorf("publicHardware(%q) = %q, want %q", in, got, want)
+		}
+	}
+	m := &config.Model{Name: "m", Deployments: []*config.Deployment{{Name: "cpu"}, {Name: "gpu", Hardware: "NVIDIA L40S"}}}
+	members := []fleet.Member{{Model: "m", Deployment: "cpu", Hardware: "linux/amd64"}, {Model: "m", Deployment: "cpu", Hardware: "linux/arm64"}}
+	if got, want := gpus(m, members, nil), []string{"CPU only", "NVIDIA L40S"}; !slices.Equal(got, want) {
+		t.Errorf("gpus = %q, want %q", got, want)
 	}
 }
