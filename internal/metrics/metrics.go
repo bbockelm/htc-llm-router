@@ -21,6 +21,7 @@ type Metrics struct {
 	Duration    *prometheus.HistogramVec
 	Tokens      *prometheus.CounterVec
 	DecodeRatio *prometheus.HistogramVec
+	OutputSpeed *prometheus.HistogramVec
 
 	WorkersLost    *prometheus.CounterVec
 	WorkerFailures *prometheus.CounterVec
@@ -60,6 +61,8 @@ func New() *Metrics {
 		Tokens:      counter("tokens_total", "Tokens, by kind: prompt, cached or output.", "model", "class", "kind"),
 		DecodeRatio: hist("decode_speed_ratio", "Observed output speed over the profile's, per stream.",
 			[]float64{.1, .25, .5, .7, .85, 1, 1.15, 1.5, 2, 4}, "model", "hardware", "deployment"),
+		OutputSpeed: hist("output_tokens_per_second", "Output tokens per second after the first, per stream.",
+			[]float64{1, 2, 5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 150, 200, 300, 500}, "model", "hardware"),
 
 		WorkersLost:    counter("workers_lost_total", "Workers that disappeared while in service.", "model", "hardware"),
 		WorkerFailures: counter("worker_failures_total", "Workers that failed, by stage.", "model", "deployment", "stage"),

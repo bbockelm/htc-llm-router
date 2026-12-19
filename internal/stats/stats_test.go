@@ -285,6 +285,7 @@ func TestPageHeaders(t *testing.T) {
 		{"/", "302", "", ""},
 		{"/ui/", "200", "text/html", `<script src="app.js"`},
 		{"/ui/app.js", "200", "text/javascript", "use strict"},
+		{"/ui/common.js", "200", "text/javascript", "window.ui"},
 		{"/ui/style.css", "200", "text/css", "--series"},
 		{"/ui/api/stats", "200", "application/json", `"models"`},
 		{"/ui/api/stats?window=year", "400", "", ""},
@@ -318,7 +319,7 @@ func TestPageHeaders(t *testing.T) {
 // The page must work under the CSP: no inline script or style, nothing from
 // elsewhere.
 func TestPageIsSelfContained(t *testing.T) {
-	for _, f := range []string{"static/index.html", "static/app.js", "static/style.css"} {
+	for _, f := range []string{"static/index.html", "static/app.js", "static/common.js", "static/style.css", "static/public.html", "static/public.js"} {
 		b, err := static.ReadFile(f)
 		if err != nil {
 			t.Fatal(err)

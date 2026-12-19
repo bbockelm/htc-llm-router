@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model status</title>
+<link rel="stylesheet" href="style.css">
+<script src="common.js" defer></script>
+<script src="public.js" defer></script>
+</head>
+<body>
+<header>
+	<h1>Model status</h1>
+	<div class="filters">
+		<span id="updated" class="muted"></span>
+		<span id="error" class="error" role="alert"></span>
+	</div>
+	<div class="tiles" id="tiles"></div>
+</header>
+<main id="main">
+	<h2>Models</h2>
+	<div class="filters"><input type="search" id="models-filter" placeholder="Filter models" aria-label="Filter models"></div>
+	<div id="models-table"></div>
+	<details class="how">
+		<summary>How to read</summary>
+		<ul>
+			<li><span class="status good">Ready</span> The model answers requests now.</li>
+			<li><span class="status warning">Starting</span> A copy of the model is loading. The time left is an estimate.</li>
+			<li><span class="status">Asleep</span> No copy is running. The first request starts one.</li>
+			<li>Startup times count from when a GPU is free.</li>
+			<li>Context: the most tokens, prompt and output together, that one request can hold.</li>
+		</ul>
+	</details>
+
+	<h2>Use</h2>
+	<div class="filters">
+		<label>Time range
+			<select id="window">
+				<option value="last_24_hours">Last 24 hours</option>
+				<option value="last_7_days">Last 7 days</option>
+			</select>
+		</label>
+		<input type="search" id="use-filter" placeholder="Filter models" aria-label="Filter models by use">
+	</div>
+	<p class="note" id="use-since"></p>
+	<div id="use-table"></div>
+	<details class="how">
+		<summary>How to read</summary>
+		<ul>
+			<li>GPU-hours: GPU time spent on requests, in hours of the model's usual GPU.</li>
+			<li>First token: the median time from a request starting to run to its first output, for streamed requests.</li>
+			<li>Output speed: the median tokens per second of each streamed answer after its first token.</li>
+		</ul>
+	</details>
+</main>
+</body>
+</html>

@@ -65,8 +65,8 @@ func (h hist) quantile(q float64) (float64, bool) {
 // modelSample is one model at one moment. Counters and histograms count from
 // the router's start.
 type modelSample struct {
-	requests, failed, output float64
-	ttft, wait, startup      hist
+	requests, failed, output   float64
+	ttft, wait, startup, speed hist
 
 	queued, running  int
 	capacity, demand float64
@@ -131,6 +131,7 @@ func (s *Server) take(now time.Time) sample {
 		{s.Metrics.TTFT, func(ms *modelSample) *hist { return &ms.ttft }},
 		{s.Metrics.QueueWait, func(ms *modelSample) *hist { return &ms.wait }},
 		{s.Metrics.Startup, func(ms *modelSample) *hist { return &ms.startup }},
+		{s.Metrics.OutputSpeed, func(ms *modelSample) *hist { return &ms.speed }},
 	} {
 		for _, m := range collect(h.c) {
 			if ms := get(m); ms != nil {

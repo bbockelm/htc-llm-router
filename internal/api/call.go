@@ -517,7 +517,9 @@ func (c *call) observe(l *sched.Lease, u usage, events int, started, first, last
 		return
 	}
 	conc := max(int(math.Round(area/dt.Seconds())), 1)
-	ratio := c.s.Book.ObserveDecode(k, min(conc, l.Worker.Slots), float64(n-1)/dt.Seconds())
+	tps := float64(n-1) / dt.Seconds()
+	c.s.Metrics.OutputSpeed.WithLabelValues(k.Model, k.Hardware).Observe(tps)
+	ratio := c.s.Book.ObserveDecode(k, min(conc, l.Worker.Slots), tps)
 	c.s.Metrics.DecodeRatio.WithLabelValues(k.Model, k.Hardware, k.Deployment).Observe(ratio)
 	c.s.Sched.ObserveSpeed(l.Worker.ID, ratio)
 }
