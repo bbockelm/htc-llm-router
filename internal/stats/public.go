@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/bbockelm/htc-llm-router/internal/config"
@@ -283,11 +284,21 @@ func classify(now time.Time, ready int, starting []fleet.Member, usual func(flee
 	return stateStarting, startsIn, waiting
 }
 
+// publicHardware is how the page names hardware. A copy with no GPU names
+// its platform, such as linux/amd64.
+func publicHardware(h string) string {
+	if os, arch, ok := strings.Cut(h, "/"); ok && os != "" && arch != "" && !strings.ContainsAny(h, " \t") {
+		return "CPU only"
+	}
+	return h
+}
+
 // gpus names the hardware a model runs on: what each deployment configures,
 // or else what its copies report now and have reported before.
 func gpus(m *config.Model, members []fleet.Member, profiles []perf.Profile) []string {
 	out := []string{}
 	add := func(h string) {
+		h = publicHardware(h)
 		if h != "" && !slices.Contains(out, h) {
 			out = append(out, h)
 		}
