@@ -79,6 +79,11 @@ Each model has its own queue, workers and fairshare. Nothing on one model waits
 for, or gives way to, a request for another: batch work on one model runs while an
 interactive request for another waits for a machine.
 
+The exception is fallback: an interactive chat request for a model with no ready
+worker may, after `LLM_MODEL_<tag>_FALLBACK_AFTER`, go to the first model in
+`LLM_MODEL_<tag>_FALLBACK` with a free slot. It takes only a free slot there, and
+the model asked for goes on starting.
+
 **Order.** All interactive requests go before all batch requests for the same
 model. Within a class the user with the lowest usage goes first, counting what
 their running requests are expected to cost. Within a user, first come first

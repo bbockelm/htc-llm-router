@@ -13,7 +13,9 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/bbockelm/htc-llm-router/internal/config"
@@ -44,10 +46,12 @@ type call struct {
 	s     *Server
 	api   string
 	model *config.Model
-	user  string
-	class sched.Class
-	body  body
-	req   *sched.Request
+	// fellBackFrom is the model asked for, if another one answers.
+	fellBackFrom *config.Model
+	user         string
+	class        sched.Class
+	body         body
+	req          *sched.Request
 
 	streaming bool
 	// hold keeps a stream back until it is complete. Batch clients do not
@@ -56,6 +60,8 @@ type call struct {
 	wantUsage bool // the client asked for the usage event
 	bytes     int
 
+	// mu guards what headers reads, which a stream's keepalive may call.
+	mu      sync.Mutex
 	start   time.Time
 	waited  time.Duration
 	out     *clientStream
@@ -81,14 +87,6 @@ func newCall(s *Server, api, user string, class sched.Class, m *config.Model, b 
 		b.set("stream_options", opts)
 	}
 
-	salt := m.Name
-	salted := false
-	for _, d := range m.Deployments {
-		salted = salted || d.Engine.CacheSalt
-	}
-	if salted {
-		salt += "\x00" + user
-	}
 	parts := promptParts(api, b)
 	for _, p := range parts {
 		c.bytes += len(p)
@@ -96,19 +94,80 @@ func newCall(s *Server, api, user string, class sched.Class, m *config.Model, b 
 	r := &sched.Request{ID: rand.Text(), User: user, Model: m.Name, Class: class}
 	r.PromptTokens = min(s.Book.EstimateTokens(m.Name, c.bytes), m.ContextLength)
 	if api != config.APIEmbeddings {
-		r.Prefix = kvhash.Chain(salt, parts...)
+		r.Prefix = kvhash.Chain(cacheSalt(m, user), parts...)
 		r.ExpectedOutput = s.Book.ExpectedOutput(m.Name, class.String(), outputLimit(b)) * max(b.integer("n"), 1)
+	}
+	if class == sched.Interactive && fallsBack(api, b) {
+		r.FallbackAfter = m.FallbackAfter.D()
+		for _, fb := range m.Fallbacks {
+			n := s.Book.EstimateTokens(fb.Name, c.bytes)
+			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength {
+				continue
+			}
+			r.Fallbacks = append(r.Fallbacks, sched.Alternative{Model: fb.Name, Prefix: kvhash.Chain(cacheSalt(fb, user), parts...), PromptTokens: n,
+				ExpectedOutput: s.Book.ExpectedOutput(fb.Name, class.String(), outputLimit(b)) * max(b.integer("n"), 1)})
+		}
 	}
 	c.req = r
 	return c
 }
 
+// cacheSalt keeps a model's KV-cache entries apart, and its users' if any
+// deployment does.
+func cacheSalt(m *config.Model, user string) string {
+	for _, d := range m.Deployments {
+		if d.Engine.CacheSalt {
+			return m.Name + "\x00" + user
+		}
+	}
+	return m.Name
+}
+
+// fallsBack reports whether another model may answer the request: it is made
+// of messages, not a prompt in one model's template, and does not refer to
+// state an engine keeps.
+func fallsBack(api string, b body) bool {
+	switch api {
+	case config.APIChat, config.APIMessages:
+		return true
+	case config.APIResponses:
+		return b.str("previous_response_id") == "" && len(b["conversation"]) == 0
+	}
+	return false
+}
+
+// switchModel follows the request to the model that took it instead, and
+// reports whether there was one.
+func (c *call) switchModel() bool {
+	m := c.s.Config.Model(c.req.Model)
+	if m == nil || m == c.model {
+		return false
+	}
+	c.mu.Lock()
+	c.fellBackFrom = c.model
+	c.model = m
+	c.mu.Unlock()
+	c.body.set("model", m.Name)
+	c.s.Metrics.Fallbacks.WithLabelValues(c.fellBackFrom.Name, m.Name).Inc()
+	c.s.Log.Info("request fell back to another model", "request", c.req.ID, "user", c.user, "class", c.class.String(),
+		"model", c.fellBackFrom.Name, "to", m.Name, "waited", time.Since(c.start).Round(time.Millisecond))
+	return true
+}
+
 func (c *call) anthropic() bool { return c.api == config.APIMessages }
 
 func (c *call) headers(h http.Header) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	h.Set("X-HTC-Request-Id", c.req.ID)
 	h.Set("X-HTC-Queue-Ms", strconv.FormatInt(c.waited.Milliseconds(), 10))
 	h.Set("X-HTC-Attempts", strconv.Itoa(c.tries))
+	if c.tries > 0 {
+		h.Set("X-HTC-Model", c.model.Name)
+	}
+	if c.fellBackFrom != nil {
+		h.Set("X-HTC-Fallback-From", c.fellBackFrom.Name)
+	}
 }
 
 // run sees a request through and returns its status code.
@@ -159,10 +218,17 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, c *call) (code int)
 			return fail(http.StatusServiceUnavailable, "overloaded_error", err.Error(), time.Minute)
 		}
 		if c.tries == 0 {
+			if c.switchModel() {
+				log = s.Log.With("request", c.req.ID, "user", c.user, "model", c.model.Name, "requested", c.fellBackFrom.Name, "class", c.class.String())
+			}
+			c.mu.Lock()
 			c.waited = l.Waited
+			c.mu.Unlock()
 			s.Metrics.QueueWait.WithLabelValues(c.model.Name, c.class.String()).Observe(l.Waited.Seconds())
 		}
+		c.mu.Lock()
 		c.tries++
+		c.mu.Unlock()
 
 		status, err := c.attempt(r.Context(), w, l)
 		switch {

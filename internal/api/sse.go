@@ -74,6 +74,8 @@ type clientStream struct {
 
 func newClientStream(w http.ResponseWriter, every time.Duration, headers func(http.Header)) *clientStream {
 	s := &clientStream{w: w, rc: http.NewResponseController(w), headers: headers, every: every}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.timer = time.AfterFunc(every, s.keepalive)
 	return s
 }

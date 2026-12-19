@@ -30,6 +30,7 @@ func TestGrow(t *testing.T) {
 		{"negligible rate", 0, 4, demand{interactiveRate: 1e-4}, []supply{spark}, nil},
 		{"minimum", 2, 4, demand{}, []supply{spark}, []string{"spark", "spark"}},
 		{"first request", 0, 4, demand{batchCount: 1, batchQueue: 0.001, startup: start}, []supply{spark}, []string{"spark"}},
+		{"a request went to another model", 0, 4, demand{wanted: true}, []supply{spark}, []string{"spark"}},
 		{"interactive rate", 0, 8, demand{interactiveRate: 1}, []supply{with(spark, func(s *supply) { s.ready = 1 })}, []string{"spark"}},
 		{"idle jobs are capped", 0, 8, demand{interactiveRate: 9}, []supply{spark}, []string{"spark", "spark"}},
 		{"capped, then the next deployment", 0, 8, demand{interactiveRate: 1.2}, []supply{spark, mini}, []string{"spark", "spark", "mini", "mini"}},

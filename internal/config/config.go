@@ -195,6 +195,13 @@ type Model struct {
 	MaxWorkers    int      `knob:"MAX_WORKERS"`
 	// ReferenceHardware is the hardware whose speed prices this model.
 	ReferenceHardware string `knob:"REFERENCE_HARDWARE"`
+	// Fallback lists the tags of models that may answer an interactive
+	// request for this one, in order of preference, once it has waited
+	// FallbackAfter and this model has no ready worker.
+	Fallback      []string  `knob:"FALLBACK"`
+	FallbackAfter *Duration `knob:"FALLBACK_AFTER"`
+	// Fallbacks are the models Fallback names.
+	Fallbacks []*Model
 	// Deployments are listed by tag in LLM_MODEL_<tag>_DEPLOYMENTS.
 	Deployments []*Deployment
 }
@@ -341,6 +348,9 @@ func (c *Config) setDefaults() {
 		}
 		def(&m.ContextLength, 8192)
 		def(&m.MaxWorkers, 1)
+		if m.FallbackAfter == nil {
+			m.FallbackAfter = new(Duration(time.Minute))
+		}
 		for _, d := range m.Deployments {
 			if d == nil {
 				continue
@@ -426,6 +436,12 @@ func (c *Config) validate() error {
 		bad("LLM_ROUTER_MODELS lists no models")
 	}
 	seen := map[string]bool{}
+	byTag := map[string]*Model{}
+	for _, m := range c.Models {
+		if m != nil {
+			byTag[strings.ToUpper(m.Tag)] = m
+		}
+	}
 	for i, m := range c.Models {
 		if m == nil {
 			bad("model %d is empty", i)
@@ -450,6 +466,20 @@ func (c *Config) validate() error {
 		}
 		if len(m.Deployments) == 0 {
 			bad("LLM_MODEL_%s_DEPLOYMENTS lists no deployments", m.Tag)
+		}
+		m.Fallbacks = nil
+		for _, tag := range m.Fallback {
+			fb := byTag[strings.ToUpper(tag)]
+			switch {
+			case fb == nil:
+				bad("LLM_MODEL_%s_FALLBACK: %q is not a model tag in LLM_ROUTER_MODELS", m.Tag, tag)
+			case fb == m:
+				bad("LLM_MODEL_%s_FALLBACK: a model cannot fall back to itself", m.Tag)
+			case slices.Contains(m.Fallbacks, fb):
+				bad("LLM_MODEL_%s_FALLBACK lists %s twice", m.Tag, tag)
+			default:
+				m.Fallbacks = append(m.Fallbacks, fb)
+			}
 		}
 		names := map[string]bool{}
 		for j, d := range m.Deployments {
