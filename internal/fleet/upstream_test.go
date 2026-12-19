@@ -191,3 +191,21 @@ func TestUpstreamSameName(t *testing.T) {
 		t.Errorf("body rewritten: %d bytes", r.ContentLength)
 	}
 }
+
+func TestUpstreamAt(t *testing.T) {
+	for base, want := range map[string]string{"http://h/api/v1": "http://h/api/v1/chat/completions", "http://h/api/v1/": "http://h/api/v1/chat/completions", "http://h": "http://h/chat/completions"} {
+		up, err := newUpstream(&config.Model{Name: "m"}, &config.Deployment{URL: base, UpstreamModel: "m", Slots: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := up.at("/v1/chat/completions"); err != nil || got.String() != want {
+			t.Errorf("%s: %v %v", base, got, err)
+		}
+	}
+	up, _ := newUpstream(&config.Model{Name: "m"}, &config.Deployment{URL: "http://h/api/v1", UpstreamModel: "m", Slots: 1})
+	for _, p := range []string{"/v1/../admin", "/v1/a/../../x", "/v2/models", "/models"} {
+		if got, err := up.at(p); err == nil {
+			t.Errorf("%s: %v", p, got)
+		}
+	}
+}

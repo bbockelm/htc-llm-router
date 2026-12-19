@@ -61,10 +61,12 @@ func newUpstream(m *config.Model, d *config.Deployment) (*upstream, error) {
 // at is the server's address for a path under /v1.
 func (u *upstream) at(path string) (*url.URL, error) {
 	rest, ok := strings.CutPrefix(path, "/v1/")
-	if !ok {
+	if !ok || slices.Contains(strings.Split(rest, "/"), "..") {
 		return nil, fmt.Errorf("%s is not under /v1/", path)
 	}
-	return u.base.JoinPath(rest), nil
+	to := *u.base
+	to.Path, to.RawPath = strings.TrimSuffix(to.Path, "/")+"/"+rest, ""
+	return &to, nil
 }
 
 // RoundTrip sends a request meant for a worker's engine to the server.
