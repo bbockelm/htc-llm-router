@@ -40,7 +40,10 @@ func TestTokenWarmsAModel(t *testing.T) {
 	if code != http.StatusCreated {
 		t.Fatalf("create: %d %s", code, body)
 	}
-	var created struct{ Secret string }
+	var created struct {
+		Secret string
+		Token  struct{ ID string }
+	}
 	if err := json.Unmarshal([]byte(body), &created); err != nil {
 		t.Fatal(err)
 	}
@@ -68,5 +71,15 @@ func TestTokenWarmsAModel(t *testing.T) {
 	// A key-file caller may not warm.
 	if code, body = e.send("http://"+e.API+"/v1/models/gpt-test/warm", "sesame", nil, "X-HTC-User", "bob"); code != http.StatusForbidden {
 		t.Errorf("warm with the key file: %d %s", code, body)
+	}
+	// Revoking the token ends its lease at once.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodDelete, "http://"+e.Admin+"/admin/tokens/"+created.Token.ID, nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("revoke: %v %v", resp, err)
+	}
+	read(t, resp)
+	if l := e.get(e.Admin, "/admin/leases"); strings.Contains(l, "alice") {
+		t.Errorf("leases after revoking: %s", l)
 	}
 }

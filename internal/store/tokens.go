@@ -48,11 +48,11 @@ func unmillis(ms int64) time.Time {
 
 // PutToken records a new token.
 func (s *Store) PutToken(ctx context.Context, t Token) error {
-	models, err := json.Marshal(t.Models)
+	models, err := json.Marshal(list(t.Models))
 	if err != nil {
 		return err
 	}
-	warm, err := json.Marshal(t.Warm)
+	warm, err := json.Marshal(list(t.Warm))
 	if err != nil {
 		return err
 	}
@@ -80,7 +80,16 @@ func scanToken(r scanner) (Token, error) {
 		return t, err
 	}
 	t.CreatedAt, t.ExpiresAt, t.LastUsed, t.RevokedAt = unmillis(created), unmillis(expires), unmillis(used), unmillis(revoked)
+	t.Models, t.Warm = list(t.Models), list(t.Warm)
 	return t, nil
+}
+
+// list makes a nil list empty, which JSON writes as [] and not null.
+func list(l []string) []string {
+	if l == nil {
+		return []string{}
+	}
+	return l
 }
 
 // TokenByHash finds a token by the hash of its secret.

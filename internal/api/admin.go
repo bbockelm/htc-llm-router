@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
@@ -37,7 +38,7 @@ func (s *Server) RegisterAdmin(mux *http.ServeMux) {
 
 // adminName is who the admin listener's proxy says is asking.
 func adminName(r *http.Request) string {
-	for _, h := range []string{"X-Forwarded-Email", "X-Forwarded-User", "X-Auth-Request-Email", "X-Auth-Request-User"} {
+	for _, h := range []string{"X-Forwarded-User", "X-Forwarded-Email", "X-Auth-Request-User", "X-Auth-Request-Email"} {
 		if v := strings.TrimSpace(r.Header.Get(h)); v != "" && len(v) <= 256 {
 			return v
 		}
@@ -90,6 +91,10 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 		adminError(w, http.StatusBadRequest, "bad request: "+err.Error())
 		return
 	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		adminError(w, http.StatusBadRequest, "bad request: data after the JSON object")
+		return
+	}
 	by := adminName(r)
 	secret, t, err := tk.Create(r.Context(), s.Config, spec, by)
 	if err != nil {
@@ -123,6 +128,9 @@ func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) {
 		s.Log.Error("cannot revoke API token", "err", err)
 		adminError(w, http.StatusInternalServerError, "cannot revoke the token")
 		return
+	}
+	if s.EndToken != nil {
+		s.EndToken(t.ID)
 	}
 	s.Log.Info("revoked API token", "token", t.ID, "kind", t.Kind, "user", t.User, "gateway", t.Gateway, "by", by)
 	writeJSON(w, map[string]any{"token": tokenView{t, tk.State(t)}})

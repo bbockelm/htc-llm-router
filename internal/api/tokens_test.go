@@ -26,6 +26,8 @@ type tokenEnv struct {
 	admin  *http.ServeMux
 	mu     sync.Mutex
 	leases []fleet.WarmLease
+	ended  []string
+	full   bool
 }
 
 func newTokenEnv(t *testing.T) *tokenEnv {
@@ -42,15 +44,23 @@ func newTokenEnv(t *testing.T) *tokenEnv {
 	e := &tokenEnv{t: t, s: newFallbackEnv(t, cfg).s}
 	e.s.Auth = auth.New(cfg.API, auth.NewTokens(st), nil)
 	e.s.Auth.Require = true
-	e.s.Warm = func(l fleet.WarmLease) fleet.WarmLease {
+	e.s.Warm = func(l fleet.WarmLease) (fleet.WarmLease, error) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		if e.full {
+			return fleet.WarmLease{}, fleet.ErrTooManyLeases
+		}
 		if !l.Until.After(time.Now()) {
-			return fleet.WarmLease{}
+			return fleet.WarmLease{}, nil
 		}
 		l.Since = time.Now()
 		e.leases = append(e.leases, l)
-		return l
+		return l, nil
+	}
+	e.s.EndToken = func(token string) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.ended = append(e.ended, token)
 	}
 	e.s.Leases = func() []fleet.WarmLease {
 		e.mu.Lock()
@@ -269,5 +279,61 @@ func TestWarmSaysStarting(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || v.Availability.State != x.want {
 			t.Errorf("will start %v, %v s: %d %s, want %s", x.willStart, x.seconds, w.Code, w.Body, x.want)
 		}
+	}
+}
+
+// TestAdminTokenChecks: lists come back as lists, empty scopes are refused,
+// and the proxy's user is preferred to its email.
+func TestAdminTokenChecks(t *testing.T) {
+	e := newTokenEnv(t)
+	w := e.do(e.admin, http.MethodPost, "/admin/tokens", map[string]any{"kind": "user", "user": "alice"},
+		"X-Forwarded-Email", "alice@example.org", "X-Forwarded-User", "sub-123")
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"created_by": "sub-123"`) || !strings.Contains(w.Body.String(), `"warm": []`) {
+		t.Errorf("created by: %d %s", w.Code, w.Body)
+	}
+	if w := e.do(e.admin, http.MethodGet, "/admin/tokens", nil); !strings.Contains(w.Body.String(), `"warm": []`) || strings.Contains(w.Body.String(), "null") {
+		t.Errorf("a token without warm scope: %s", w.Body)
+	}
+	for _, bad := range []map[string]any{
+		{"kind": "user", "user": "a", "models": []string{}},
+		{"kind": "user", "user": "a", "models": []string{"small"}, "warm": []string{"big"}},
+		{"kind": "user", "user": "a", "models": []string{"small"}, "warm": []string{"*"}},
+		{"kind": "gateway", "gateway": "key-file"},
+		{"kind": "user", "user": " alice"},
+		{"kind": "user", "user": "a", "expires_in": int64(1) << 62},
+	} {
+		if w := e.do(e.admin, http.MethodPost, "/admin/tokens", bad); w.Code != http.StatusBadRequest {
+			t.Errorf("%v: %d %s", bad, w.Code, w.Body)
+		}
+	}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/admin/tokens", strings.NewReader(`{"kind": "user", "user": "a"} {"kind": "user", "user": "b"}`))
+	r.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	e.admin.ServeHTTP(rec, r)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("trailing data: %d %s", rec.Code, rec.Body)
+	}
+}
+
+// TestWarmLeaseBounds: a full lease table answers 429, a lease ends with its
+// token, and revoking a token ends its leases.
+func TestWarmLeaseBounds(t *testing.T) {
+	e := newTokenEnv(t)
+	secret, tok := e.create(map[string]any{"kind": "user", "user": "alice", "warm": []string{"*"}, "expires_in": 30})
+	warm := func() *httptest.ResponseRecorder {
+		return e.do(e.api, http.MethodPost, "/v1/models/big/warm", map[string]any{"seconds": 600}, "Authorization", "Bearer "+secret)
+	}
+	w := warm()
+	var v warmResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || v.Seconds > 30 || v.Seconds < 29 {
+		t.Errorf("a lease past its token's expiry: %d %s", w.Code, w.Body)
+	}
+	e.full = true
+	if w := warm(); w.Code != http.StatusTooManyRequests {
+		t.Errorf("full: %d %s", w.Code, w.Body)
+	}
+	e.do(e.admin, http.MethodDelete, "/admin/tokens/"+tok["id"].(string), nil)
+	if len(e.ended) != 1 || e.ended[0] != tok["id"] {
+		t.Errorf("revoking ended the leases of %v", e.ended)
 	}
 }

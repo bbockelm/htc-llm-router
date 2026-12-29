@@ -75,10 +75,10 @@ the secret, which starts with `htcllm_`, is shown once. A token is either
   `litellm-chtc`. Its requests name their user in `LLM_ROUTER_USER_HEADERS`, and
   the gateway's name goes with each request to the scheduler and the log.
 
-A token may be limited to some models (`models`, default `*`) and allowed to
-warm some (`warm`, default none). It may expire, and can be revoked at once. A
-revoked, expired or unknown `htcllm_` token gets 401; a model outside its scope
-gets 403.
+A token may be limited to some models (`models`, default `*`; an empty list is
+refused) and allowed to warm some of those (`warm`, default none). It may expire,
+and can be revoked at once. A revoked, expired or unknown `htcllm_` token gets
+401; a model outside its scope gets 403.
 
 Keys in `LLM_ROUTER_API_KEY_FILE` still work, as a gateway named `key-file` that
 may use every model and warm none. With no key file and without
@@ -99,7 +99,7 @@ The router does not authenticate these endpoints: whoever reaches the admin
 listener can create tokens. Keep the listener private, and route `/admin/`
 through an authenticating proxy that admits only token administrators,
 separately from `/ui/` if the stats page has a wider audience. Behind
-oauth2-proxy, the `X-Forwarded-Email` or `X-Forwarded-User` header is recorded as
+oauth2-proxy, the `X-Forwarded-User` or else `X-Forwarded-Email` header is recorded as
 who created or revoked a token. Requests from another site's pages are refused.
 
 ```sh
@@ -124,7 +124,10 @@ answer has the lease's end (`expires_at`), the `seconds` left, and the model's
 the lease is about to start a worker. Calling again renews the lease;
 `{"seconds": 0}` ends it. Without `seconds`, and above `LLM_ROUTER_WARM_MAX`,
 the lease is `LLM_ROUTER_WARM_MAX` long. There is one lease per model, user and
-gateway; a gateway token warms for the user its headers name. A lease costs the
+gateway; a gateway token warms for the user its headers name. A lease ends no
+later than its token, and revoking the token ends it at once. Past
+`LLM_ROUTER_WARM_MAX_LEASES_PER_TOKEN` leases for one token, or
+`LLM_ROUTER_WARM_MAX_LEASES` in all, a new lease gets 429. A lease costs the
 user no fair share; requests do, as always. A restart forgets leases.
 
 ### Headers

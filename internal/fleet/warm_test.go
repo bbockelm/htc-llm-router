@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -11,6 +12,15 @@ import (
 	"github.com/bbockelm/htc-llm-router/internal/store"
 	"github.com/bbockelm/htc-llm-router/internal/tunnel"
 )
+
+func mustWarm(t *testing.T, f *Fleet, l WarmLease) WarmLease {
+	t.Helper()
+	l, err := f.Warm(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return l
+}
 
 func warmFleet(t *testing.T) (*Fleet, *removals) {
 	t.Helper()
@@ -38,7 +48,7 @@ func TestWarmLeaseStartsAWorker(t *testing.T) {
 	if f.WillStart("m") {
 		t.Error("will start a worker with nothing to do")
 	}
-	l := f.Warm(WarmLease{Model: "m", User: "alice", Gateway: "gw", Token: "t1", Until: time.Now().Add(time.Minute)})
+	l := mustWarm(t, f, WarmLease{Model: "m", User: "alice", Gateway: "gw", Token: "t1", Until: time.Now().Add(time.Minute)})
 	if l.Since.IsZero() || len(f.Leases()) != 1 {
 		t.Fatalf("lease %+v, leases %v", l, f.Leases())
 	}
@@ -53,18 +63,18 @@ func TestWarmLeaseStartsAWorker(t *testing.T) {
 		t.Error("will start another worker with one on its way")
 	}
 	// One is enough, however many hold leases.
-	f.Warm(WarmLease{Model: "m", User: "bob", Until: time.Now().Add(time.Minute)})
+	mustWarm(t, f, WarmLease{Model: "m", User: "bob", Until: time.Now().Add(time.Minute)})
 	f.scale(t.Context(), f.cfg.Model("m"))
 	if len(p.submitted) != 1 {
 		t.Errorf("submitted %v for two leases, want one worker", p.submitted)
 	}
 
 	// Renewing keeps the start; a past Until ends the lease.
-	again := f.Warm(WarmLease{Model: "m", User: "alice", Gateway: "gw", Until: time.Now().Add(time.Hour)})
+	again := mustWarm(t, f, WarmLease{Model: "m", User: "alice", Gateway: "gw", Until: time.Now().Add(time.Hour)})
 	if !again.Since.Equal(l.Since) || !again.Until.After(l.Until) {
 		t.Errorf("renewed %+v from %+v", again, l)
 	}
-	if ended := f.Warm(WarmLease{Model: "m", User: "alice", Gateway: "gw", Until: time.Now()}); !ended.Until.IsZero() {
+	if ended := mustWarm(t, f, WarmLease{Model: "m", User: "alice", Gateway: "gw", Until: time.Now()}); !ended.Until.IsZero() {
 		t.Errorf("ended lease %+v", ended)
 	}
 	if ls := f.Leases(); len(ls) != 1 || ls[0].User != "bob" {
@@ -98,5 +108,64 @@ func TestWarmLeaseKeepsTheLastWorker(t *testing.T) {
 		if gone := !w.drainBy.IsZero(); gone == leased {
 			t.Errorf("leased %v: worker given up %v", leased, gone)
 		}
+	}
+}
+
+// TestWarmLeaseCaps: a token may hold so many leases, and all tokens so many;
+// renewing or ending one is always allowed.
+func TestWarmLeaseCaps(t *testing.T) {
+	f, _ := warmFleet(t)
+	f.cfg.API.WarmMaxLeasesPerToken, f.cfg.API.WarmMaxLeases = 2, 3
+	soon := time.Now().Add(time.Minute)
+	lease := func(user, token string, until time.Time) error {
+		_, err := f.Warm(WarmLease{Model: "m", User: user, Gateway: "gw", Token: token, Until: until})
+		return err
+	}
+	for _, x := range []struct {
+		user, token string
+		until       time.Time
+		ok          bool
+	}{
+		{"a", "t1", soon, true},
+		{"b", "t1", soon, true},
+		{"c", "t1", soon, false},               // past the token's cap
+		{"a", "t1", soon.Add(time.Hour), true}, // a renewal
+		{"c", "t2", soon, true},
+		{"d", "t3", soon, false},      // past the total
+		{"a", "t2", soon, true},       // a's lease passes to t2, its second
+		{"b", "t2", soon, false},      // t2's third
+		{"b", "t1", time.Now(), true}, // ending one
+		{"d", "t3", soon, true},
+	} {
+		err := lease(x.user, x.token, x.until)
+		if (err == nil) != x.ok {
+			t.Errorf("%s with %s: %v, want ok %v", x.user, x.token, err, x.ok)
+		}
+		if err != nil && !errors.Is(err, ErrTooManyLeases) {
+			t.Errorf("%s with %s: %v", x.user, x.token, err)
+		}
+	}
+}
+
+// TestWarmLeaseEndsWithItsToken: revoking a token ends its leases and refuses
+// it new ones; others' leases stay.
+func TestWarmLeaseEndsWithItsToken(t *testing.T) {
+	f, _ := warmFleet(t)
+	soon := time.Now().Add(time.Minute)
+	mustWarm(t, f, WarmLease{Model: "m", User: "a", Token: "t1", Until: soon})
+	mustWarm(t, f, WarmLease{Model: "m", User: "b", Token: "t2", Until: soon})
+	f.EndToken("t1")
+	if ls := f.Leases(); len(ls) != 1 || ls[0].Token != "t2" {
+		t.Errorf("leases after revoking t1: %+v", ls)
+	}
+	if _, err := f.Warm(WarmLease{Model: "m", User: "a", Token: "t1", Until: soon}); err == nil {
+		t.Error("a revoked token renewed its lease")
+	}
+	if f.WillStart("m") != true {
+		t.Error("t2's lease no longer wants a worker")
+	}
+	f.EndToken("t2")
+	if f.WillStart("m") {
+		t.Error("a revoked token's lease still wants a worker")
 	}
 }

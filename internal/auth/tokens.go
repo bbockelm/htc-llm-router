@@ -27,6 +27,16 @@ var ErrNotFound = errors.New("no such token")
 
 var gatewayRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]{0,63}$`)
 
+// Verified tokens are remembered this long, and at most this many, so that
+// requests do not wait on the database. A revoke here forgets them at once.
+const (
+	cacheFor = 5 * time.Second
+	cacheMax = 4096
+)
+
+// maxExpiresIn bounds expires_in.
+const maxExpiresIn = 100 * 365 * 24 * 60 * 60
+
 // Tokens are the API tokens, kept in the store. Safe for concurrent use.
 type Tokens struct {
 	store *store.Store
@@ -36,11 +46,21 @@ type Tokens struct {
 	mu sync.Mutex
 	// used holds last uses not saved yet, by token ID.
 	used map[string]time.Time
+	// cache holds tokens looked up lately, by hash.
+	cache map[string]cached
+	// revoked are the IDs revoked by this process, refused whatever a
+	// lookup under way when they were revoked returns.
+	revoked map[string]bool
+}
+
+type cached struct {
+	tok store.Token
+	at  time.Time
 }
 
 // NewTokens keeps tokens in st.
 func NewTokens(st *store.Store) *Tokens {
-	return &Tokens{store: st, used: map[string]time.Time{}}
+	return &Tokens{store: st, used: map[string]time.Time{}, cache: map[string]cached{}, revoked: map[string]bool{}}
 }
 
 func (t *Tokens) clock() time.Time {
@@ -57,7 +77,8 @@ type Spec struct {
 	User    string `json:"user"`
 	Gateway string `json:"gateway"`
 	Note    string `json:"note"`
-	// Models defaults to every model; Warm to none.
+	// Models, if nil, is every model; Warm, if nil, none. An empty Models
+	// is refused.
 	Models []string `json:"models"`
 	Warm   []string `json:"warm"`
 	// ExpiresAt or ExpiresIn, a number of seconds, ends the token; neither
@@ -82,12 +103,15 @@ func (s *Spec) check(cfg *config.Config) error {
 func (s *Spec) validate(cfg *config.Config) error {
 	switch s.Kind {
 	case User:
-		if !validName(s.User, 256) || s.Gateway != "" {
-			return errors.New("a user token needs a user, and no gateway")
+		if !validName(s.User, 256) || s.User != strings.TrimSpace(s.User) || s.Gateway != "" {
+			return errors.New("a user token needs a user, without leading or trailing spaces, and no gateway")
 		}
 	case Gateway:
 		if !gatewayRE.MatchString(s.Gateway) || s.User != "" {
 			return errors.New("a gateway token needs a gateway name of letters, digits and ._@-, and no user")
+		}
+		if strings.EqualFold(s.Gateway, KeyFileGateway) {
+			return fmt.Errorf("the gateway name %s is reserved for LLM_ROUTER_API_KEY_FILE", KeyFileGateway)
 		}
 	default:
 		return errors.New(`kind must be "user" or "gateway"`)
@@ -95,23 +119,44 @@ func (s *Spec) validate(cfg *config.Config) error {
 	if len(s.Note) > 256 || strings.ContainsFunc(s.Note, func(c rune) bool { return c < ' ' }) {
 		return errors.New("the note must be one line of at most 256 bytes")
 	}
-	if len(s.Models) == 0 {
+	switch {
+	case s.Models == nil:
 		s.Models = []string{"*"}
+	case len(s.Models) == 0:
+		return errors.New(`models must name a model, or "*"; omit it for every model`)
 	}
-	if s.Warm == nil {
-		s.Warm = []string{}
-	}
-	for _, list := range [][]string{s.Models, s.Warm} {
-		for _, p := range list {
-			if p != "*" && cfg.Model(p) == nil {
-				return fmt.Errorf("no model %q", p)
-			}
+	use := map[string]bool{}
+	for _, p := range s.Models {
+		if p == "*" {
+			use["*"] = true
+		} else if m := cfg.Model(p); m != nil {
+			use[m.Name] = true
+		} else {
+			return fmt.Errorf("no model %q", p)
 		}
 	}
-	if s.ExpiresIn < 0 || (s.ExpiresIn > 0 && !s.ExpiresAt.IsZero()) {
-		return errors.New("give expires_at or a positive expires_in, not both")
+	for _, p := range s.Warm {
+		name := p
+		if p != "*" {
+			m := cfg.Model(p)
+			if m == nil {
+				return fmt.Errorf("no model %q", p)
+			}
+			name = m.Name
+		}
+		if !use["*"] && !use[name] {
+			return fmt.Errorf("warm names %q, which models does not allow", p)
+		}
+	}
+	if s.ExpiresIn < 0 || s.ExpiresIn > maxExpiresIn || (s.ExpiresIn > 0 && !s.ExpiresAt.IsZero()) {
+		return errors.New("give expires_at, or a positive expires_in of at most 100 years, not both")
 	}
 	return nil
+}
+
+// set sorts a list and drops repeats; it is never nil.
+func set(list []string) []string {
+	return append([]string{}, slices.Compact(slices.Sorted(slices.Values(list)))...)
 }
 
 func hash(secret string) []byte {
@@ -135,7 +180,7 @@ func (t *Tokens) Create(ctx context.Context, cfg *config.Config, s Spec, by stri
 	secret := Prefix + rand.Text()
 	tok := store.Token{
 		ID: strings.ToLower(rand.Text()[:10]), Kind: string(s.Kind), User: s.User, Gateway: s.Gateway, Note: s.Note,
-		Models: slices.Compact(slices.Sorted(slices.Values(s.Models))), Warm: slices.Compact(slices.Sorted(slices.Values(s.Warm))),
+		Models: set(s.Models), Warm: set(s.Warm),
 		CreatedBy: by, CreatedAt: now, ExpiresAt: exp, Hash: hash(secret),
 	}
 	if err := t.store.PutToken(ctx, tok); err != nil {
@@ -146,17 +191,39 @@ func (t *Tokens) Create(ctx context.Context, cfg *config.Config, s Spec, by stri
 
 // Verify returns the token whose secret this is, if it may be used now.
 func (t *Tokens) Verify(ctx context.Context, secret string) (store.Token, error) {
-	tok, ok, err := t.store.TokenByHash(ctx, hash(secret))
-	if err != nil {
-		return store.Token{}, err
-	}
+	h := hash(secret)
+	key := string(h)
 	now := t.clock()
-	if !ok || !tok.RevokedAt.IsZero() || (!tok.ExpiresAt.IsZero() && !now.Before(tok.ExpiresAt)) {
-		return store.Token{}, ErrInvalid
+	t.mu.Lock()
+	c, hit := t.cache[key]
+	t.mu.Unlock()
+	tok, ok := c.tok, true
+	if !hit || now.Sub(c.at) >= cacheFor {
+		var err error
+		if tok, ok, err = t.store.TokenByHash(ctx, h); err != nil {
+			return store.Token{}, err
+		}
 	}
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !ok || t.revoked[tok.ID] || !tok.RevokedAt.IsZero() || (!tok.ExpiresAt.IsZero() && !now.Before(tok.ExpiresAt)) {
+		delete(t.cache, key)
+		return store.Token{}, ErrInvalid
+	}
+	if !hit || now.Sub(c.at) >= cacheFor {
+		if len(t.cache) >= cacheMax {
+			for k, c := range t.cache {
+				if now.Sub(c.at) >= cacheFor {
+					delete(t.cache, k)
+				}
+			}
+			if len(t.cache) >= cacheMax {
+				clear(t.cache)
+			}
+		}
+		t.cache[key] = cached{tok, now}
+	}
 	t.used[tok.ID] = now
-	t.mu.Unlock()
 	return tok, nil
 }
 
@@ -196,6 +263,14 @@ func (t *Tokens) Revoke(ctx context.Context, id, by string) (store.Token, error)
 	if !ok {
 		return store.Token{}, ErrNotFound
 	}
+	t.mu.Lock()
+	t.revoked[id] = true
+	for k, c := range t.cache {
+		if c.tok.ID == id {
+			delete(t.cache, k)
+		}
+	}
+	t.mu.Unlock()
 	tok, _, err := t.store.Token(ctx, id)
 	return tok, err
 }

@@ -37,9 +37,11 @@ type Server struct {
 	// keys or tokens.
 	Auth *auth.Authenticator
 	// Warm and Leases start and list warm leases; nil refuses them.
-	// WillStart reports whether a worker of a model is about to be submitted.
-	Warm      func(fleet.WarmLease) fleet.WarmLease
+	// EndToken ends a revoked token's leases. WillStart reports whether a
+	// worker of a model is about to be submitted.
+	Warm      func(fleet.WarmLease) (fleet.WarmLease, error)
 	Leases    func() []fleet.WarmLease
+	EndToken  func(token string)
 	WillStart func(model string) bool
 	Started   time.Time
 }

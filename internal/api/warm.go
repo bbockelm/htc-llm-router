@@ -75,7 +75,20 @@ func (s *Server) warm(w http.ResponseWriter, r *http.Request, id string) {
 		}
 	}
 	now := time.Now()
-	l := s.Warm(fleet.WarmLease{Model: m.Name, User: caller.User, Gateway: caller.Gateway, Vouched: true, Token: caller.Token, Until: now.Add(d)})
+	until := now.Add(d)
+	// A lease ends with its token.
+	if !caller.Expires.IsZero() && caller.Expires.Before(until) {
+		until = caller.Expires
+	}
+	l, err := s.Warm(fleet.WarmLease{Model: m.Name, User: caller.User, Gateway: caller.Gateway, Vouched: true, Token: caller.Token, Until: until})
+	if errors.Is(err, fleet.ErrTooManyLeases) {
+		writeError(w, false, http.StatusTooManyRequests, "rate_limit_error", "too many warm leases; end some, or wait for them to expire")
+		return
+	}
+	if err != nil {
+		writeError(w, false, http.StatusUnauthorized, "authentication_error", "API key is invalid, expired or revoked")
+		return
+	}
 	resp := warmResponse{Object: "model.warm_lease", Model: m.Name, User: caller.User, Gateway: caller.Gateway,
 		Since: l.Since, ExpiresAt: l.Until, Availability: s.availability(m, s.Members())}
 	// The scaler runs apart from this request; a worker it is about to submit

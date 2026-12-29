@@ -62,6 +62,8 @@ type Fleet struct {
 
 	leaseMu sync.Mutex
 	leases  map[leaseKey]WarmLease
+	// endedTokens are the API tokens revoked while the router runs.
+	endedTokens map[string]bool
 
 	// fixed are the deployments at fixed addresses, each one worker.
 	fixed   []*fixedDep
@@ -116,7 +118,7 @@ func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, 
 		kick: make(chan struct{}, 1), quarantined: make(chan string, 64),
 		workers: map[string]*member{}, deps: map[string]*depState{},
 		surplus: map[string]time.Time{}, strikes: map[string][]time.Time{},
-		fellBack: map[string]time.Time{}, leases: map[leaseKey]WarmLease{}, started: time.Now(),
+		fellBack: map[string]time.Time{}, leases: map[leaseKey]WarmLease{}, endedTokens: map[string]bool{}, started: time.Now(),
 	}
 	for _, m := range cfg.Models {
 		for _, d := range m.Deployments {

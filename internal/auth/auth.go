@@ -15,6 +15,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/bbockelm/htc-llm-router/internal/config"
@@ -44,8 +45,10 @@ type Caller struct {
 	// Gateway names the front end that vouched for User: a gateway token's
 	// name, KeyFileGateway, or empty.
 	Gateway string
-	// Token is the ID of the API token presented, if any.
-	Token string
+	// Token is the ID of the API token presented, if any, and Expires when
+	// it expires, if ever.
+	Token   string
+	Expires time.Time
 	// models and warm are the token's scopes. Callers without a token may use
 	// every model and warm none.
 	models, warm []string
@@ -59,12 +62,13 @@ func (c Caller) MayUse(m *config.Model) bool {
 	return matches(c.models, m)
 }
 
-// MayWarm reports whether the caller may keep a worker of m running.
+// MayWarm reports whether the caller may keep a worker of m running. Only
+// a model it may use.
 func (c Caller) MayWarm(m *config.Model) bool {
 	if c.Kind != User && c.Kind != Gateway {
 		return false
 	}
-	return matches(c.warm, m)
+	return matches(c.warm, m) && matches(c.models, m)
 }
 
 func matches(patterns []string, m *config.Model) bool {
@@ -149,7 +153,7 @@ func (a *Authenticator) Identify(r *http.Request) (Caller, error) {
 		if err != nil {
 			return c, &Error{Status: http.StatusServiceUnavailable, Type: "api_error", Msg: "cannot check the API key"}
 		}
-		c = Caller{Kind: Kind(t.Kind), User: t.User, Gateway: t.Gateway, Token: t.ID, models: t.Models, warm: t.Warm}
+		c = Caller{Kind: Kind(t.Kind), User: t.User, Gateway: t.Gateway, Token: t.ID, Expires: t.ExpiresAt, models: t.Models, warm: t.Warm}
 	case a.Open():
 		c = Caller{Kind: Anonymous}
 	case secret == "":

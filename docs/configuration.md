@@ -37,6 +37,8 @@ Types:
 | `LLM_ROUTER_USER_HEADERS` | `X-HTC-User` | list. Headers naming the user, tried in order. A header naming two users is refused. A user token's request may only name the token's user |
 | `LLM_ROUTER_DEFAULT_USER` | | User for requests without one, except those with a user token |
 | `LLM_ROUTER_WARM_MAX` | 3600 | seconds. Longest [warm lease](../README.md#keeping-a-model-warm) |
+| `LLM_ROUTER_WARM_MAX_LEASES` | 500 | Warm leases in force at once |
+| `LLM_ROUTER_WARM_MAX_LEASES_PER_TOKEN` | 20 | Warm leases one token holds. A gateway token may warm for any user it names |
 | `LLM_ROUTER_PRIORITY_HEADER` | `X-HTC-Priority` | Header with `interactive` or `batch`. Of several values, the least urgent wins |
 | `LLM_ROUTER_DEFAULT_PRIORITY` | `interactive` | |
 | `LLM_ROUTER_MAX_BODY_BYTES` | 67108864 | number |

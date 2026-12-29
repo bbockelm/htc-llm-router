@@ -127,14 +127,38 @@ func TestSpecChecks(t *testing.T) {
 		{Kind: User, User: "a", ExpiresIn: -1},
 		{Kind: User, User: "a", ExpiresIn: 5, ExpiresAt: now.Add(time.Hour)},
 		{Kind: User, User: "a", ExpiresAt: now.Add(-time.Hour)},
+		{Kind: User, User: "a", ExpiresIn: maxExpiresIn + 1},
+		{Kind: User, User: "a", Models: []string{}},
+		{Kind: User, User: "a", Models: []string{"small"}, Warm: []string{"big"}},
+		{Kind: User, User: "a", Models: []string{"small"}, Warm: []string{"*"}},
+		{Kind: User, User: "alice "},
+		{Kind: Gateway, Gateway: "key-file"},
+		{Kind: Gateway, Gateway: "KEY-FILE"},
 	} {
 		var se *SpecError
 		if _, _, err := tk.Create(t.Context(), cfg, s, ""); !errors.As(err, &se) {
 			t.Errorf("%+v: %v", s, err)
 		}
 	}
-	if _, tok := create(t, cfg, tk, Spec{Kind: User, User: "a", Models: []string{"small", "large", "small"}, Warm: []string{"*"}}); !slices.Equal(tok.Models, []string{"large", "small"}) {
+	if _, tok := create(t, cfg, tk, Spec{Kind: User, User: "a", Models: []string{"small", "large", "small"}, Warm: []string{"big"}}); !slices.Equal(tok.Models, []string{"large", "small"}) {
 		t.Errorf("models %v", tok.Models)
+	}
+	create(t, cfg, tk, Spec{Kind: User, User: "a", Warm: []string{"*"}})
+	// Stored and read back, lists are never nil.
+	ts, err := tk.List(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tok := range ts {
+		if tok.Models == nil || tok.Warm == nil {
+			t.Errorf("nil list in %+v", tok)
+		}
+	}
+	if err := tk.store.PutToken(t.Context(), store.Token{ID: "nils", Kind: "user", User: "z", Hash: []byte("h")}); err != nil {
+		t.Fatal(err)
+	}
+	if tok, _, _ := tk.store.Token(t.Context(), "nils"); tok.Models == nil || tok.Warm == nil {
+		t.Errorf("nil lists read back as %+v", tok)
 	}
 }
 
@@ -147,7 +171,8 @@ func TestScopes(t *testing.T) {
 	}{
 		{Caller{Kind: User, models: []string{"*"}}, true, true, false},
 		{Caller{Kind: User, models: []string{"large"}, warm: []string{"big"}}, true, false, true},
-		{Caller{Kind: Gateway, models: []string{"small"}, warm: []string{"*"}}, false, true, true},
+		{Caller{Kind: Gateway, models: []string{"small"}, warm: []string{"*"}}, false, true, false},
+		{Caller{Kind: Gateway, models: []string{"*"}, warm: []string{"large"}}, true, true, true},
 		{Caller{Kind: KeyFile}, true, true, false},
 		{Caller{Kind: Anonymous}, true, true, false},
 	} {
@@ -241,5 +266,55 @@ func TestIdentify(t *testing.T) {
 	c, err := (&Authenticator{Tokens: tk, Require: true}).Identify(r)
 	if err != nil || c.Token != gwTok.ID || c.MayUse(cfg.Model("big")) || !c.MayUse(cfg.Model("small")) {
 		t.Errorf("X-Api-Key: %+v %v", c, err)
+	}
+}
+
+// TestVerifyCache: a verified token is remembered for a few seconds, not past
+// its expiry, and not past a revoke, even one that raced a lookup.
+func TestVerifyCache(t *testing.T) {
+	cfg, tk, now := testEnv(t)
+	secret, _ := create(t, cfg, tk, Spec{Kind: User, User: "alice", ExpiresIn: 4})
+	other, otherTok := create(t, cfg, tk, Spec{Kind: User, User: "bob"})
+	for _, s := range []string{secret, other} {
+		if _, err := tk.Verify(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// With the database gone, the cache answers.
+	if err := tk.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(cacheFor - time.Second)
+	if got, err := tk.Verify(t.Context(), other); err != nil || got.ID != otherTok.ID {
+		t.Fatalf("cached: %+v %v", got, err)
+	}
+	if _, err := tk.Verify(t.Context(), secret); !errors.Is(err, ErrInvalid) {
+		t.Errorf("expired while cached: %v", err)
+	}
+	*now = now.Add(time.Second)
+	if _, err := tk.Verify(t.Context(), other); err == nil || errors.Is(err, ErrInvalid) {
+		t.Errorf("after the cache time, the database is asked: %v", err)
+	}
+}
+
+// TestRevokeBeatsCache: a revoke here refuses the token at once, even if a
+// lookup that began before it put the token back in the cache.
+func TestRevokeBeatsCache(t *testing.T) {
+	cfg, tk, now := testEnv(t)
+	secret, tok := create(t, cfg, tk, Spec{Kind: User, User: "alice"})
+	if _, err := tk.Verify(t.Context(), secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tk.Revoke(t.Context(), tok.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tk.Verify(t.Context(), secret); !errors.Is(err, ErrInvalid) {
+		t.Errorf("revoked: %v", err)
+	}
+	tk.mu.Lock()
+	tk.cache[string(hash(secret))] = cached{tok, *now}
+	tk.mu.Unlock()
+	if _, err := tk.Verify(t.Context(), secret); !errors.Is(err, ErrInvalid) {
+		t.Errorf("revoked, but cached by a racing lookup: %v", err)
 	}
 }
