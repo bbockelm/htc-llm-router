@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -29,13 +30,19 @@ type HTCondor struct {
 	cfg      config.HTCondor
 	hcfg     *hconfig.Config
 
+	log *slog.Logger
+
 	mu     sync.Mutex
 	schedd *htcondor.Schedd
+
+	credsMu      sync.Mutex
+	credsChecked time.Time
+	newCredd     func() creddChecker // tests only
 }
 
 // NewHTCondor uses the HTCondor configuration the router's came from.
-func NewHTCondor(instance string, cfg config.HTCondor, h *hconfig.Config) *HTCondor {
-	return &HTCondor{instance: instance, cfg: cfg, hcfg: h}
+func NewHTCondor(instance string, cfg config.HTCondor, h *hconfig.Config, log *slog.Logger) *HTCondor {
+	return &HTCondor{instance: instance, cfg: cfg, hcfg: h, log: log}
 }
 
 // BrokerSecurity is the security configuration for registering with a CCB.
@@ -107,6 +114,7 @@ func (h *HTCondor) Submit(ctx context.Context, s Spec) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	h.checkCreds(ctx)
 	cluster, ads, err := schedd.SubmitRemote(ctx, desc)
 	if err != nil {
 		return "", h.forget(fmt.Errorf("submit: %w", err))
