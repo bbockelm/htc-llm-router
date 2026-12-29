@@ -8,7 +8,9 @@ file named by `-config`. Everything HTCondor configuration allows works: macros,
 
 `htc-llm-router -check` validates the configuration and names knobs that start
 with `LLM_ROUTER_`, `LLM_MODEL_` or `LLM_DEPLOYMENT_` but are not read, which is
-usually a misspelling.
+usually a misspelling. It also warns of a model whose deployments are all
+[restricted](#restricted-deployments), and of `ALLOWED_USERS` with neither
+`LLM_ROUTER_API_KEY_FILE` nor `LLM_ROUTER_REQUIRE_TOKEN`.
 
 Types:
 
@@ -210,9 +212,58 @@ shares.
 | `EXPECT_PREFILL_TPS`, `EXPECT_DECODE_TPS` | 500, 50 | Speeds assumed until the first benchmark |
 | `EXPECT_STARTUP` | 600 | seconds. Startup assumed until the first worker is ready |
 | `MAX_RUNTIME` | 0 | seconds. How long the pool lets a job run. Ahead of it, by the startup time and 10 minutes, a worker stops counting toward capacity, so a replacement may start; 10 minutes ahead, it drains. 0 is no limit |
+| `ALLOWED_USERS`, `ALLOWED_GATEWAYS` | | list. Restrict the deployment to these users and gateways; see below |
 
 [examples/htc-llm-router.conf](../examples/htc-llm-router.conf) has two
 deployments of one model, one of them shared.
+
+### Restricted deployments
+
+A deployment with `ALLOWED_USERS` or `ALLOWED_GATEWAYS` serves only requests
+from a user in `ALLOWED_USERS` or through a gateway in `ALLOWED_GATEWAYS`; with
+neither, it serves everyone. Names are matched exactly, without wildcards. The
+user is a user token's user, or the one `LLM_ROUTER_USER_HEADERS` names, or
+`LLM_ROUTER_DEFAULT_USER`, which `-check` warns of if it is listed. It matches
+`ALLOWED_USERS` only if an [API token](../README.md#api-tokens) or a key from
+`LLM_ROUTER_API_KEY_FILE` vouches for it; a request with neither names its own
+user and matches no one. The gateway is a gateway token's name, or `key-file`
+for a key from `LLM_ROUTER_API_KEY_FILE`.
+
+- The router starts a worker of a restricted deployment only for the load of the
+  requests it allows. Other requests start workers of the model's open
+  deployments, and never wait for, or go to, a restricted worker, even an idle
+  one.
+- Requests that a restricted deployment allows may use it and the open
+  deployments: new workers go to the first deployment in `DEPLOYMENTS` that
+  allows them and can take one. A deployment whose job has waited
+  `LLM_ROUTER_STARVED_AFTER` gives way to the next deployment that allows the
+  same requests.
+- `MIN_WORKERS` workers go to the open deployments, if the model has any.
+- A request for a model whose every deployment is restricted to others falls
+  back at once, without `FALLBACK_AFTER`, under the rules of
+  [Fallback](#fallback), to a `FALLBACK` model the caller may use, and while it
+  waits it counts toward starting the first of them. With no such fallback it is
+  refused at once with status 403.
+- A request falls back only to workers of the fallback model that it may use.
+- A deployment at a fixed address may be restricted too.
+
+A knob that is set must name someone: `ALLOWED_USERS = $(UNDEFINED)` is an
+error, not an open deployment. To open a deployment, remove the knob.
+
+`/v1/models` lists only the models the caller may use, and counts in their
+availability only the workers it may use; `/v1/models/<id>` of another model is
+404, and so is warming one. A [warm lease](../README.md#keeping-a-model-warm)
+starts and keeps only workers its holder may use. The [public status page](public-status.md) counts the copies and hardware
+of a model's open deployments, or of all its deployments if none is open. The
+[stats page](stats-page.md) shows each deployment's allowed users and gateways;
+`/v1/models` and the public page never do.
+
+```
+# The lab's own GPUs serve the lab; everyone else gets the shared pool.
+LLM_MODEL_qwen_DEPLOYMENTS = lab shared
+LLM_DEPLOYMENT_qwen_lab_ALLOWED_USERS = alice@example.edu, bob@example.edu
+LLM_DEPLOYMENT_qwen_lab_REQUIREMENTS = Machine == "gpu1.example.edu"
+```
 
 ### Fixed addresses
 
@@ -228,7 +279,7 @@ a model's only deployment, one of several, or a fallback.
 | `API_KEY_FILE` | | path. Bearer key the server wants |
 | `HARDWARE` | | Required. Hardware behind the server, for pricing and display |
 | `SLOTS` | 4 | Requests sent to the server at once |
-| `ENGINE_CONTINUATION`, `ENGINE_CACHE_SALT`, `ENGINE_KV_CACHE_TOKENS`, `EXPECT_PREFILL_TPS`, `EXPECT_DECODE_TPS` | | As above |
+| `ENGINE_CONTINUATION`, `ENGINE_CACHE_SALT`, `ENGINE_KV_CACHE_TOKENS`, `EXPECT_PREFILL_TPS`, `EXPECT_DECODE_TPS`, `ALLOWED_USERS`, `ALLOWED_GATEWAYS` | | As above |
 
 The router asks for `<URL>/models` every 15 s. When it answers with 2xx and
 lists `UPSTREAM_MODEL`, the deployment is benchmarked as a new worker is and

@@ -208,15 +208,16 @@ func (s *Server) BuildPublic(ctx context.Context, now time.Time) (*PublicStatus,
 			v := s.Book.ForDeployment(m.Name, d.Name).StartupSeconds
 			pm.Startup = &v
 		}
+		shown := publicDeployment(m)
 		for _, w := range st.Workers {
 			pm.Running += w.Inflight
-			if w.State == sched.Ready.String() {
+			if w.State == sched.Ready.String() && shown(w.Key.Deployment) {
 				pm.CopiesReady++
 			}
 		}
 		var starting []fleet.Member
 		for _, w := range members {
-			if w.Model == m.Name && w.Pending() {
+			if w.Model == m.Name && w.Pending() && shown(w.Deployment) {
 				starting = append(starting, w)
 			}
 		}
@@ -243,13 +244,23 @@ func waiting(st sched.Stats) PublicWaiting {
 	return PublicWaiting{Interactive: st.Queued[sched.Interactive], Batch: st.Queued[sched.Batch]}
 }
 
-// usualDeployment is the deployment a model starts on first: the first that
-// may run at all, as the scaler picks. A model whose deployments are all at
-// fixed addresses has none.
+// publicDeployment reports whether the page counts a deployment's copies and
+// hardware: the open deployments of a model that has any, or else all of them.
+func publicDeployment(m *config.Model) func(deployment string) bool {
+	if !m.Serves(0) {
+		return func(string) bool { return true }
+	}
+	return func(d string) bool { return m.OnlyFor(d) == 0 }
+}
+
+// usualDeployment is the deployment a model starts on first: the first shown
+// on the page that may run at all, as the scaler picks. A model whose
+// deployments are all at fixed addresses has none.
 func usualDeployment(m *config.Model) *config.Deployment {
 	var first *config.Deployment
+	shown := publicDeployment(m)
 	for _, d := range m.Deployments {
-		if d.Fixed() {
+		if d.Fixed() || !shown(d.Name) {
 			continue
 		}
 		if d.MaxWorkers > 0 {
@@ -304,8 +315,8 @@ func publicHardware(h string) string {
 	return h
 }
 
-// gpus names the hardware a model runs on: what each deployment configures,
-// or else what its copies report now and have reported before.
+// gpus names the hardware a model runs on: what each deployment shown
+// configures, or else what its copies report now and have reported before.
 func gpus(m *config.Model, members []fleet.Member, profiles []perf.Profile) []string {
 	out := []string{}
 	add := func(h string) {
@@ -314,7 +325,11 @@ func gpus(m *config.Model, members []fleet.Member, profiles []perf.Profile) []st
 			out = append(out, h)
 		}
 	}
+	shown := publicDeployment(m)
 	for _, d := range m.Deployments {
+		if !shown(d.Name) {
+			continue
+		}
 		if d.Hardware != "" {
 			add(d.Hardware)
 			continue

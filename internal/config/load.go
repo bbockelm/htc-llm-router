@@ -100,7 +100,9 @@ func FromHTCondor(h *hconfig.Config) (*Config, error) {
 			}
 			// A deployment's own knob, or one shared by every model that
 			// lists a deployment of this tag.
-			s.fill(reflect.ValueOf(dep).Elem(), []string{deploymentPrefix + tag + "_" + d + "_", deploymentPrefix + d + "_"})
+			prefixes := []string{deploymentPrefix + tag + "_" + d + "_", deploymentPrefix + d + "_"}
+			s.fill(reflect.ValueOf(dep).Elem(), prefixes)
+			s.nonEmpty(prefixes, "ALLOWED_USERS", "ALLOWED_GATEWAYS")
 			m.Deployments = append(m.Deployments, dep)
 		}
 		c.Models = append(c.Models, m)
@@ -113,7 +115,26 @@ func FromHTCondor(h *hconfig.Config) (*Config, error) {
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
+	c.Warnings = append(c.Warnings, c.warnings()...)
 	return c, nil
+}
+
+// nonEmpty refuses a list knob that is set but names nothing, as when it
+// refers to a macro that is not defined: an allowlist that is empty would let
+// everyone in. Of the prefixes, the first that sets the knob is the one used.
+func (s *source) nonEmpty(prefixes []string, knobs ...string) {
+	for _, k := range knobs {
+		for _, p := range prefixes {
+			v, found, err := s.h.GetChecked(p + k)
+			if err != nil || !found {
+				continue
+			}
+			if len(hconfig.SplitConfigList(v)) == 0 {
+				s.errs = append(s.errs, fmt.Errorf("%s%s is set but names no one; remove it to open the deployment to everyone", p, k))
+			}
+			break
+		}
+	}
 }
 
 // HTC returns the HTCondor configuration the router's came from. Its

@@ -45,21 +45,21 @@ func TestWarmLeaseStartsAWorker(t *testing.T) {
 		t.Fatalf("an ended lease: submitted %v, leases %v", p.submitted, f.Leases())
 	}
 
-	if f.WillStart("m") {
+	if f.WillStart("m", 0) {
 		t.Error("will start a worker with nothing to do")
 	}
 	l := mustWarm(t, f, WarmLease{Model: "m", User: "alice", Gateway: "gw", Token: "t1", Until: time.Now().Add(time.Minute)})
 	if l.Since.IsZero() || len(f.Leases()) != 1 {
 		t.Fatalf("lease %+v, leases %v", l, f.Leases())
 	}
-	if !f.WillStart("m") {
+	if !f.WillStart("m", 0) {
 		t.Error("a lease on an idle model: will not start a worker")
 	}
 	f.scale(t.Context(), f.cfg.Model("m"))
 	if len(p.submitted) != 1 {
 		t.Fatalf("submitted %v for a lease, want one worker", p.submitted)
 	}
-	if f.WillStart("m") {
+	if f.WillStart("m", 0) {
 		t.Error("will start another worker with one on its way")
 	}
 	// One is enough, however many hold leases.
@@ -96,15 +96,12 @@ func TestWarmLeaseKeepsTheLastWorker(t *testing.T) {
 		}
 		f.workers["w"] = w
 		f.sched.AddWorker(&sched.Worker{ID: "w", Key: perf.Key{Hardware: "Test GPU", Model: "m", Deployment: "d"}, Machine: "ep1", Slots: 4})
-		var d demand
-		if leased {
-			d.leases = []WarmLease{{Model: "m", User: "alice"}}
-		}
+		ds := []demand{{leased: leased}}
 		ready := f.sched.Stats("m").Workers
 		deps := []supply{{name: "d", ready: 1, speed: 1}}
 		m := f.cfg.Model("m")
-		f.shrink(m, d, 1, ready, deps, now)
-		f.shrink(m, d, 1, ready, deps, now.Add(f.cfg.Scaling.IdleTimeout.D()))
+		f.shrink(m, ds, time.Time{}, deps, []float64{1}, ready, now)
+		f.shrink(m, ds, time.Time{}, deps, []float64{1}, ready, now.Add(f.cfg.Scaling.IdleTimeout.D()))
 		if gone := !w.drainBy.IsZero(); gone == leased {
 			t.Errorf("leased %v: worker given up %v", leased, gone)
 		}
@@ -161,11 +158,11 @@ func TestWarmLeaseEndsWithItsToken(t *testing.T) {
 	if _, err := f.Warm(WarmLease{Model: "m", User: "a", Token: "t1", Until: soon}); err == nil {
 		t.Error("a revoked token renewed its lease")
 	}
-	if f.WillStart("m") != true {
+	if f.WillStart("m", 0) != true {
 		t.Error("t2's lease no longer wants a worker")
 	}
 	f.EndToken("t2")
-	if f.WillStart("m") {
+	if f.WillStart("m", 0) {
 		t.Error("a revoked token's lease still wants a worker")
 	}
 }

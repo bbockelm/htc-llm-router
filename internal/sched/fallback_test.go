@@ -36,7 +36,7 @@ func setupFallback(t *testing.T) *fbFixture {
 		f.ledgers[name] = fairshare.New(time.Hour, 1, nil)
 	}
 	f.Scheduler = New(ms, q, perf.NewBook(ms, nil), f.ledgers, func(string) Outlook { return Outlook{Growable: true} },
-		Events{FellBack: func(from, to string) { f.moves = append(f.moves, from+">"+to) }})
+		Events{FellBack: func(from, to string, _ config.Access) { f.moves = append(f.moves, from+">"+to) }})
 	return f
 }
 

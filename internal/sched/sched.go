@@ -44,10 +44,13 @@ type Scheduler struct {
 // queue is one model. Models share nothing, fairshare included.
 type queue struct {
 	name    string
+	model   *config.Model
 	waiting map[Class]map[string][]*Request // per user, oldest first
 	workers map[string]*Worker
 	rate    map[Class]*rate
-	ledger  *fairshare.Ledger
+	// rates split rate by the callers' access.
+	rates  map[config.Access]map[Class]*rate
+	ledger *fairshare.Ledger
 	// meters compare users of one class with a fair division of that class.
 	meters map[Class]*fairshare.Meter
 	// pending is each user's reserved, uncharged GPU-seconds.
@@ -146,7 +149,8 @@ func New(models []*config.Model, cfg config.Queue, book *perf.Book, ledgers fair
 		due:     map[*Request]struct{}{},
 	}
 	for _, m := range models {
-		q := &queue{name: m.Name, waiting: map[Class]map[string][]*Request{}, workers: map[string]*Worker{}, rate: map[Class]*rate{},
+		q := &queue{name: m.Name, model: m, waiting: map[Class]map[string][]*Request{}, workers: map[string]*Worker{}, rate: map[Class]*rate{},
+			rates:  map[config.Access]map[Class]*rate{},
 			ledger: ledgers[m.Name], meters: map[Class]*fairshare.Meter{},
 			pending: map[string]float64{}, count: map[string]int{}, waits: map[string]map[Class]*waits{},
 			load: Load{Busy: map[Class]float64{}, Waiting: map[Class]float64{}}, loadAt: time.Now()}
@@ -180,7 +184,16 @@ func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 		return nil, ErrUnavailable
 	}
 	q.touch(now)
-	if len(q.workers) == 0 && out.Pending == 0 && !out.Growable {
+	if !r.resubmitted {
+		r.access = q.model.Access(r.User, r.Gateway, r.Vouched)
+		r.closed = !q.model.Serves(r.access)
+	}
+	if r.closed && s.refuge(r) == nil {
+		s.mu.Unlock()
+		return nil, ErrForbidden
+	}
+	out = out.narrow(q.model, r.access)
+	if !r.closed && q.usable(r) == 0 && out.Pending == 0 && !out.Growable {
 		s.mu.Unlock()
 		return nil, ErrUnavailable
 	}
@@ -196,11 +209,16 @@ func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 		r.enqueued = now
 		r.resubmitted = true
 		r.exclude = map[string]exclusion{}
-		q.rate[r.Class].add(r.cost, now)
+		q.arrive(r, now)
 	}
 	r.grant = make(chan *Lease, 1)
 	q.enqueue(r)
 	mayFallBack := r.Class == Interactive && len(r.Fallbacks) > 0 && !r.started
+	if r.closed {
+		// The model can never take it: it may fall back at once.
+		r.due, mayFallBack = true, false
+		s.due[r] = struct{}{}
+	}
 	s.dispatch(q, now)
 	s.mu.Unlock()
 
@@ -265,6 +283,36 @@ wait:
 	return nil, err
 }
 
+// mayUse reports whether a request may go to a worker: one of an open
+// deployment, or of a restricted one that allows the request's caller.
+func (r *Request) mayUse(w *Worker) bool { return r.access.May(w.only) }
+
+// usable counts the workers a request may use.
+func (q *queue) usable(r *Request) int {
+	n := 0
+	for _, w := range q.workers {
+		if r.mayUse(w) {
+			n++
+		}
+	}
+	return n
+}
+
+// arrive counts a request in the arrival rates. One the model cannot take is
+// no demand for it.
+func (q *queue) arrive(r *Request, now time.Time) {
+	q.rate[r.Class].add(r.cost, now)
+	if r.closed {
+		return
+	}
+	rs := q.rates[r.access]
+	if rs == nil {
+		rs = map[Class]*rate{Interactive: {}, Batch: {}}
+		q.rates[r.access] = rs
+	}
+	rs[r.Class].add(r.cost, now)
+}
+
 func (q *queue) enqueue(r *Request) {
 	l := q.waiting[r.Class][r.User]
 	i := sort.Search(len(l), func(i int) bool { return l[i].enqueued.After(r.enqueued) })
@@ -298,7 +346,9 @@ func (q *queue) dequeue(r *Request) {
 func (s *Scheduler) uncached(q *queue, r *Request) int {
 	best := 0
 	for _, w := range q.workers {
-		best = max(best, w.blocks.Match(r.Prefix))
+		if r.mayUse(w) {
+			best = max(best, w.blocks.Match(r.Prefix))
+		}
 	}
 	return max(r.PromptTokens-best*tokensPerBlock, 1)
 }
@@ -314,7 +364,7 @@ func (s *Scheduler) admit(q *queue, r *Request, out Outlook) error {
 	if mine >= lim.MaxQueued {
 		return &ThrottledError{RetryAfter: retryAfter(wait, 0), Reason: "too many requests waiting for this user"}
 	}
-	if out.Growable || len(q.workers) == 0 {
+	if out.Growable || q.usable(r) == 0 {
 		return nil
 	}
 	if wait > lim.MaxWait.D() {
@@ -331,7 +381,7 @@ func (s *Scheduler) predictWait(q *queue, r *Request) time.Duration {
 	capacity := 0.0
 	free := false
 	for _, w := range q.workers {
-		if w.state != Ready {
+		if w.state != Ready || !r.mayUse(w) {
 			continue
 		}
 		capacity += s.speed(w)
@@ -358,6 +408,9 @@ func (s *Scheduler) predictWait(q *queue, r *Request) time.Duration {
 		return 0
 	}
 	for _, w := range q.workers {
+		if !r.mayUse(w) {
+			continue
+		}
 		for l := range w.inflight {
 			// Interactive requests do not wait for batch to finish.
 			if l.req.Class <= r.Class {
@@ -427,8 +480,8 @@ func (s *Scheduler) fallBacks(q *queue, now time.Time) {
 }
 
 // fallBack gives a waiting request to the first of its fallbacks with a free
-// slot, if the model it asked for has no ready worker. A model whose workers
-// are all busy is only a queue to wait in.
+// slot it may use, if the model it asked for has no ready worker it may use. A
+// model whose workers are all busy is only a queue to wait in.
 func (s *Scheduler) fallBack(r *Request, now time.Time) {
 	from := s.models[r.Model]
 	if !r.due || from == nil || !from.queued(r) {
@@ -436,7 +489,7 @@ func (s *Scheduler) fallBack(r *Request, now time.Time) {
 	}
 	if !r.FallbackWhenBusy {
 		for _, w := range from.workers {
-			if w.state == Ready {
+			if w.state == Ready && r.mayUse(w) {
 				return
 			}
 		}
@@ -446,9 +499,10 @@ func (s *Scheduler) fallBack(r *Request, now time.Time) {
 		if to == nil {
 			continue
 		}
+		access := to.model.Access(r.User, r.Gateway, r.Vouched)
 		var open []*Worker
 		for _, w := range to.workers {
-			if s.freeSlots(w, r.Class) > 0 && !r.avoids(w, now) {
+			if s.freeSlots(w, r.Class) > 0 && !r.avoids(w, now) && access.May(w.only) {
 				open = append(open, w)
 			}
 		}
@@ -458,17 +512,33 @@ func (s *Scheduler) fallBack(r *Request, now time.Time) {
 		from.touch(now)
 		from.dequeue(r)
 		to.touch(now)
+		fromAccess := r.access
 		r.fellBackFrom, r.Fallbacks = r.Model, nil
 		r.Model, r.Prefix, r.PromptTokens, r.ExpectedOutput = a.Model, a.Prefix, a.PromptTokens, a.ExpectedOutput
+		r.access, r.closed = access, false
 		r.cost = s.book.Cost(r.Model, s.uncached(to, r), r.ExpectedOutput)
-		to.rate[r.Class].add(r.cost, now)
+		to.arrive(r, now)
 		w, cached := s.place(r, open, now)
 		s.start(to, r, w, cached, now)
 		if s.events.FellBack != nil {
-			s.events.FellBack(r.fellBackFrom, r.Model)
+			s.events.FellBack(r.fellBackFrom, r.Model, fromAccess)
 		}
 		return
 	}
+}
+
+// refuge is the first of a request's fallbacks that may take it, for a
+// request whose own model cannot; nil if there is none.
+func (s *Scheduler) refuge(r *Request) *Alternative {
+	if r.Class != Interactive || r.started {
+		return nil
+	}
+	for i, a := range r.Fallbacks {
+		if to := s.models[a.Model]; to != nil && to.model.Serves(to.model.Access(r.User, r.Gateway, r.Vouched)) {
+			return &r.Fallbacks[i]
+		}
+	}
+	return nil
 }
 
 func (s *Scheduler) dispatchOne(q *queue, c Class, now time.Time) bool {
@@ -522,11 +592,12 @@ func (r *Request) avoids(w *Worker, now time.Time) bool {
 	return ok && w.successes == x.successes && now.Sub(x.at) < retryDelay
 }
 
-// place picks the worker that should finish the request soonest.
+// place picks, of the workers the request may use, the one that should
+// finish it soonest.
 func (s *Scheduler) place(r *Request, open []*Worker, now time.Time) (best *Worker, cached int) {
 	bestScore := math.Inf(1)
 	for _, w := range open {
-		if r.avoids(w, now) {
+		if r.avoids(w, now) || !r.mayUse(w) {
 			continue
 		}
 		hit := min(w.blocks.Match(r.Prefix)*tokensPerBlock, r.PromptTokens)
@@ -599,7 +670,7 @@ func (s *Scheduler) preempt(q *queue, now time.Time) {
 		if w.state != Ready {
 			continue
 		}
-		usable := slices.ContainsFunc(heads, func(r *Request) bool { return !r.avoids(w, now) })
+		usable := slices.ContainsFunc(heads, func(r *Request) bool { return r.mayUse(w) && !r.avoids(w, now) })
 		for l := range w.inflight {
 			switch {
 			case l.preempting:
@@ -635,6 +706,7 @@ func (s *Scheduler) AddWorker(w *Worker) {
 		return
 	}
 	q.touch(now)
+	w.only = q.model.OnlyFor(w.Key.Deployment)
 	w.state = Ready
 	w.inflight = map[*Lease]struct{}{}
 	w.blocks = kvhash.NewSet(w.KVBlocks)
@@ -851,6 +923,18 @@ type Stats struct {
 	QueuedUsers map[Class]int
 	Load        Load
 	Users       []UserStat
+	// Demand splits the queue, the arrivals and the running requests by the
+	// callers' access to the model's restricted deployments.
+	Demand map[config.Access]*Demand
+}
+
+// Demand is the part of a model's load that comes from callers with the same
+// access.
+type Demand struct {
+	Queued     map[Class]int
+	QueuedWork map[Class]float64
+	Rate       map[Class]float64
+	Running    int
 }
 
 // UserStat is one user's part in a model.
@@ -878,10 +962,24 @@ func (s *Scheduler) Stats(model string) Stats {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	st := Stats{Queued: map[Class]int{}, QueuedWork: map[Class]float64{}, Rate: map[Class]float64{}, Oldest: map[Class]time.Duration{}, QueuedUsers: map[Class]int{}}
+	st := Stats{Queued: map[Class]int{}, QueuedWork: map[Class]float64{}, Rate: map[Class]float64{}, Oldest: map[Class]time.Duration{}, QueuedUsers: map[Class]int{},
+		Demand: map[config.Access]*Demand{}}
 	q := s.models[model]
 	if q == nil {
 		return st
+	}
+	demand := func(a config.Access) *Demand {
+		d := st.Demand[a]
+		if d == nil {
+			d = &Demand{Queued: map[Class]int{}, QueuedWork: map[Class]float64{}, Rate: map[Class]float64{}}
+			st.Demand[a] = d
+		}
+		return d
+	}
+	for a, rs := range q.rates {
+		for c, r := range rs {
+			demand(a).Rate[c] = r.get(now)
+		}
 	}
 	for _, c := range Classes {
 		st.Queued[c], st.QueuedWork[c], st.Oldest[c] = 0, 0, 0
@@ -891,9 +989,28 @@ func (s *Scheduler) Stats(model string) Stats {
 			st.Queued[c] += len(rs)
 			st.QueuedWork[c] += totalCost(rs)
 			st.Oldest[c] = max(st.Oldest[c], now.Sub(rs[0].enqueued))
+			for _, r := range rs {
+				if !r.closed {
+					d := demand(r.access)
+					d.Queued[c]++
+					d.QueuedWork[c] += r.cost
+				}
+			}
+		}
+	}
+	// A request whose own model cannot take it is demand for its first
+	// fallback that can.
+	for r := range s.due {
+		if a := s.refuge(r); r.closed && a != nil && a.Model == model {
+			d := demand(q.model.Access(r.User, r.Gateway, r.Vouched))
+			d.Queued[r.Class]++
+			d.QueuedWork[r.Class] += s.book.Cost(model, a.PromptTokens, a.ExpectedOutput)
 		}
 	}
 	for _, w := range q.workers {
+		for l := range w.inflight {
+			demand(l.req.access).Running++
+		}
 		ws := WorkerStat{ID: w.ID, Key: w.Key, Machine: w.Machine, Reliable: w.Reliable, State: w.state.String(),
 			Slots: w.Slots, Inflight: len(w.inflight), Speed: s.speed(w), Health: w.health, Samples: w.samples, KVBlocks: w.blocks.Len()}
 		if len(w.inflight) == 0 {

@@ -38,11 +38,12 @@ type Server struct {
 	Auth *auth.Authenticator
 	// Warm and Leases start and list warm leases; nil refuses them.
 	// EndToken ends a revoked token's leases. WillStart reports whether a
-	// worker of a model is about to be submitted.
+	// worker of a model that a caller with access may use is about to be
+	// submitted.
 	Warm      func(fleet.WarmLease) (fleet.WarmLease, error)
 	Leases    func() []fleet.WarmLease
 	EndToken  func(token string)
-	WillStart func(model string) bool
+	WillStart func(model string, access config.Access) bool
 	Started   time.Time
 }
 
@@ -196,6 +197,13 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
 	}
 	b.set("model", m.Name)
 	c := newCall(s, api, caller, cl, m, b)
+	if !m.Serves(caller.Access(m)) && !slices.ContainsFunc(c.req.Fallbacks, func(a sched.Alternative) bool {
+		fb := s.Config.Model(a.Model)
+		return fb != nil && fb.Serves(caller.Access(fb))
+	}) {
+		refuse(http.StatusForbidden, "permission_error", "model %s is not available to you", m.Name)
+		return
+	}
 	code = s.run(w, r, c)
 	model = c.model.Name
 }
@@ -226,15 +234,20 @@ type modelEntry struct {
 	Availability  availability `json:"availability"`
 }
 
-// entries describes the models, those the caller may use if keep is not nil.
-func (s *Server) entries(keep func(*config.Model) bool) []modelEntry {
+// entries describes the models the caller may use, and in their availability
+// counts the workers it may use; or with no caller, every model and worker.
+func (s *Server) entries(caller *auth.Caller) []modelEntry {
 	members := s.Members()
 	var out []modelEntry
 	for _, m := range s.Config.Models {
-		if keep != nil && !keep(m) {
+		var a availability
+		if caller == nil {
+			a = s.availability(m, members, nil)
+		} else if access, ok := callerAccess(*caller, m); ok {
+			a = s.availability(m, members, &access)
+		} else {
 			continue
 		}
-		a := s.availability(m, members)
 		e := modelEntry{ID: m.Name, Object: "model", Created: s.Started.Unix(), OwnedBy: "htcondor", Description: m.Description,
 			ContextLength: m.ContextLength, MaxModelLen: m.ContextLength, APIs: m.APIs, Availability: a}
 		out = append(out, e)
@@ -246,10 +259,24 @@ func (s *Server) entries(keep func(*config.Model) bool) []modelEntry {
 	return out
 }
 
-func (s *Server) availability(m *config.Model, members []fleet.Member) availability {
+// callerAccess is what the caller may use of m's restricted deployments, and
+// whether it may use m at all: its API token allows the model, and one of the
+// model's deployments allows the caller.
+func callerAccess(caller auth.Caller, m *config.Model) (config.Access, bool) {
+	a := caller.Access(m)
+	return a, caller.MayUse(m) && m.Serves(a)
+}
+
+// availability is the state of m. With access, it counts only the workers a
+// caller with that access may use.
+func (s *Server) availability(m *config.Model, members []fleet.Member, access *config.Access) availability {
+	may := func(deployment string) bool { return access == nil || access.May(m.OnlyFor(deployment)) }
 	a := availability{State: "cold"}
 	st := s.Sched.Stats(m.Name)
 	for _, w := range st.Workers {
+		if !may(w.Key.Deployment) {
+			continue
+		}
 		if w.State == sched.Ready.String() {
 			a.Workers++
 			a.Slots += w.Slots
@@ -260,7 +287,7 @@ func (s *Server) availability(m *config.Model, members []fleet.Member) availabil
 		a.Queued += n
 	}
 	for _, w := range members {
-		if w.Model == m.Name && w.Pending() {
+		if w.Model == m.Name && w.Pending() && may(w.Deployment) {
 			a.Pending++
 		}
 	}
@@ -288,12 +315,15 @@ func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(b.Bytes())
 }
 
+// models lists the models the caller may use. The others are not shown.
 func (s *Server) models(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, map[string]any{"object": "list", "data": s.entries(auth.From(r.Context()).MayUse)})
+	caller := auth.From(r.Context())
+	writeJSON(w, map[string]any{"object": "list", "data": s.entries(&caller)})
 }
 
 func (s *Server) model(w http.ResponseWriter, r *http.Request) {
-	for _, e := range s.entries(auth.From(r.Context()).MayUse) {
+	caller := auth.From(r.Context())
+	for _, e := range s.entries(&caller) {
 		if e.ID == r.PathValue("id") {
 			writeJSON(w, e)
 			return

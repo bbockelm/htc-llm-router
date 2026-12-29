@@ -38,6 +38,13 @@ func (s *Server) warm(w http.ResponseWriter, r *http.Request, id string) {
 		writeError(w, false, http.StatusNotFound, "model_not_found", "no such model")
 		return
 	}
+	// A model whose deployments are all closed to the caller is not found, as
+	// in /v1/models.
+	access := caller.Access(m)
+	if !m.Serves(access) {
+		writeError(w, false, http.StatusNotFound, "model_not_found", "no such model")
+		return
+	}
 	if !caller.MayWarm(m) {
 		writeError(w, false, http.StatusForbidden, "permission_error", "this API key may not warm model "+m.Name)
 		return
@@ -80,7 +87,7 @@ func (s *Server) warm(w http.ResponseWriter, r *http.Request, id string) {
 	if !caller.Expires.IsZero() && caller.Expires.Before(until) {
 		until = caller.Expires
 	}
-	l, err := s.Warm(fleet.WarmLease{Model: m.Name, User: caller.User, Gateway: caller.Gateway, Vouched: true, Token: caller.Token, Until: until})
+	l, err := s.Warm(fleet.WarmLease{Model: m.Name, User: caller.User, Gateway: caller.Gateway, Vouched: caller.Vouched(), Token: caller.Token, Until: until})
 	if errors.Is(err, fleet.ErrTooManyLeases) {
 		writeError(w, false, http.StatusTooManyRequests, "rate_limit_error", "too many warm leases; end some, or wait for them to expire")
 		return
@@ -90,10 +97,10 @@ func (s *Server) warm(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	resp := warmResponse{Object: "model.warm_lease", Model: m.Name, User: caller.User, Gateway: caller.Gateway,
-		Since: l.Since, ExpiresAt: l.Until, Availability: s.availability(m, s.Members())}
+		Since: l.Since, ExpiresAt: l.Until, Availability: s.availability(m, s.Members(), &access)}
 	// The scaler runs apart from this request; a worker it is about to submit
 	// is already on its way.
-	if resp.Availability.State == "cold" && !l.Until.IsZero() && s.WillStart != nil && s.WillStart(m.Name) {
+	if resp.Availability.State == "cold" && !l.Until.IsZero() && s.WillStart != nil && s.WillStart(m.Name, access) {
 		resp.Availability.State = "starting"
 	}
 	if !l.Until.IsZero() {

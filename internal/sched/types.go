@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/fairshare"
 	"github.com/bbockelm/htc-llm-router/internal/kvhash"
 	"github.com/bbockelm/htc-llm-router/internal/perf"
@@ -63,6 +64,9 @@ var (
 	ErrUnavailable = errors.New("no capacity for this model")
 	// ErrTimeout means the request waited as long as it is allowed to.
 	ErrTimeout = errors.New("timed out waiting for a worker")
+	// ErrForbidden means every deployment of the model is restricted to
+	// other callers.
+	ErrForbidden = errors.New("this model is not available to you")
 )
 
 // ThrottledError refuses a request because the model is saturated.
@@ -81,7 +85,7 @@ type Request struct {
 	// Gateway names the front end that vouched for User, if any.
 	Gateway string
 	// Vouched says a token or key vouched for User; an anonymous caller
-	// names itself.
+	// names itself, and matches no deployment's allowed users.
 	Vouched bool
 	Model   string
 	Class   Class
@@ -112,6 +116,11 @@ type Request struct {
 	// due says the request has waited FallbackAfter.
 	due          bool
 	fellBackFrom string
+	// access is what the request may use of Model's restricted deployments.
+	access config.Access
+	// closed says that no deployment of Model takes the request, which waits
+	// for a fallback.
+	closed bool
 }
 
 // Alternative is a model that may answer a request, with the request's
@@ -163,6 +172,8 @@ type Worker struct {
 	// Transport reaches the engine.
 	Transport http.RoundTripper
 
+	// only is the bit of the worker's deployment if it is restricted.
+	only      config.Access
 	state     WorkerState
 	inflight  map[*Lease]struct{}
 	blocks    *kvhash.Set
@@ -187,6 +198,24 @@ type Outlook struct {
 	Growable bool
 	// Pending is how many workers have been submitted and are not ready.
 	Pending int
+	// Deployments has the outlook of each deployment, by name, for a model
+	// with restricted ones. Growable and Pending are of them all.
+	Deployments map[string]Outlook
+}
+
+// narrow is the outlook of the deployments a caller with this access may use.
+func (o Outlook) narrow(m *config.Model, a config.Access) Outlook {
+	if o.Deployments == nil {
+		return o
+	}
+	var out Outlook
+	for i, d := range m.Deployments {
+		if x, ok := o.Deployments[d.Name]; ok && a.May(m.Only(i)) {
+			out.Growable = out.Growable || x.Growable
+			out.Pending += x.Pending
+		}
+	}
+	return out
 }
 
 // Events are called with the scheduler's lock held; they must be quick and must
@@ -195,8 +224,9 @@ type Events struct {
 	Preempted   func(model string)
 	Quarantined func(worker string)
 	Throttled   func(model string, c Class)
-	// FellBack is a request for one model given to another.
-	FellBack func(from, to string)
+	// FellBack is a request for one model given to another. access is what
+	// the request may use of from's deployments.
+	FellBack func(from, to string, access config.Access)
 }
 
 // Lease is a request's right to use a worker.

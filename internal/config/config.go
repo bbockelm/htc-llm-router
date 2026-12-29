@@ -252,6 +252,10 @@ type Deployment struct {
 	// MaxRuntime is how long a job may run, as the pool enforces it. A worker
 	// is replaced and drained before then. Zero is no limit.
 	MaxRuntime Duration `knob:"MAX_RUNTIME"`
+	// AllowedUsers and AllowedGateways restrict the deployment to requests
+	// from these users or through these gateways. Both empty is open to all.
+	AllowedUsers    []string `knob:"ALLOWED_USERS"`
+	AllowedGateways []string `knob:"ALLOWED_GATEWAYS"`
 }
 
 // Engine is the inference server a worker starts.
@@ -501,6 +505,9 @@ func (c *Config) validate() error {
 		if len(m.Deployments) == 0 {
 			bad("LLM_MODEL_%s_DEPLOYMENTS lists no deployments", m.Tag)
 		}
+		if len(m.Deployments) > MaxDeployments {
+			bad("LLM_MODEL_%s_DEPLOYMENTS: at most %d deployments", m.Tag, MaxDeployments)
+		}
 		m.Fallbacks = nil
 		if m.FallbackWhenBusy && len(m.Fallback) == 0 {
 			bad("LLM_MODEL_%s_FALLBACK_WHEN_BUSY needs LLM_MODEL_%[1]s_FALLBACK", m.Tag)
@@ -534,6 +541,13 @@ func (c *Config) validate() error {
 			names[d.Name] = true
 			if d.Slots < 1 {
 				bad("%s_SLOTS must be at least 1", where)
+			}
+			for knob, names := range map[string][]string{"ALLOWED_USERS": d.AllowedUsers, "ALLOWED_GATEWAYS": d.AllowedGateways} {
+				for _, n := range names {
+					if strings.ContainsAny(n, "*?") {
+						bad("%s_%s: %q: wildcards are not supported; list each name", where, knob, n)
+					}
+				}
 			}
 			if d.Fixed() {
 				c.validateFixed(where, d, bad)
@@ -576,6 +590,29 @@ func (c *Config) validate() error {
 	return errors.Join(errs...)
 }
 
+// warnings are about settings that are valid but probably not meant.
+func (c *Config) warnings() []string {
+	var out []string
+	if c.API.KeyFile == "" && !c.API.RequireToken && slices.ContainsFunc(c.Models, func(m *Model) bool {
+		return slices.ContainsFunc(m.Deployments, func(d *Deployment) bool { return len(d.AllowedUsers) > 0 })
+	}) {
+		out = append(out, "ALLOWED_USERS is set, but without LLM_ROUTER_API_KEY_FILE or LLM_ROUTER_REQUIRE_TOKEN "+
+			"requests without an API token are let in and name their own user, which matches no allowed user")
+	}
+	for _, m := range c.Models {
+		if len(m.Deployments) > 0 && !m.Serves(0) {
+			out = append(out, fmt.Sprintf("model %s: every deployment is restricted; requests from anyone else are refused", m.Tag))
+		}
+		for _, d := range m.Deployments {
+			if u := c.API.DefaultUser; u != "" && slices.Contains(d.AllowedUsers, u) {
+				out = append(out, fmt.Sprintf("LLM_DEPLOYMENT_%s_%s_ALLOWED_USERS lists LLM_ROUTER_DEFAULT_USER %s, so requests without a user may use it",
+					m.Tag, d.Name, u))
+			}
+		}
+	}
+	return out
+}
+
 // validateFixed checks a deployment with a URL, which has no job.
 func (c *Config) validateFixed(where string, d *Deployment, bad func(string, ...any)) {
 	u, err := url.Parse(d.URL)
@@ -616,6 +653,73 @@ func (c *Config) validateFixed(where string, d *Deployment, bad func(string, ...
 // Fixed reports whether the deployment is a server at a fixed address, which
 // runs no jobs.
 func (d *Deployment) Fixed() bool { return d.URL != "" }
+
+// Restricted reports whether only some callers may use the deployment.
+func (d *Deployment) Restricted() bool { return len(d.AllowedUsers)+len(d.AllowedGateways) > 0 }
+
+// Allows reports whether a request from user, through gateway, may use the
+// deployment. Either may be empty. vouched says that something the router
+// trusts names the user; a user the caller names itself matches no one.
+func (d *Deployment) Allows(user, gateway string, vouched bool) bool {
+	return !d.Restricted() || (vouched && user != "" && slices.Contains(d.AllowedUsers, user)) ||
+		(gateway != "" && slices.Contains(d.AllowedGateways, gateway))
+}
+
+// Access is the set of a model's restricted deployments that a caller may
+// use: bit i stands for Deployments[i]. Open deployments have no bit.
+type Access uint64
+
+// MaxDeployments is how many deployments a model may have.
+const MaxDeployments = 64
+
+// Access returns what a request from user, through gateway, may use, as
+// Allows has it.
+func (m *Model) Access(user, gateway string, vouched bool) Access {
+	var a Access
+	for i, d := range m.Deployments {
+		if d.Restricted() && d.Allows(user, gateway, vouched) {
+			a |= 1 << i
+		}
+	}
+	return a
+}
+
+// Only is the bit of deployment i: zero if the deployment is open.
+func (m *Model) Only(i int) Access {
+	if i < 0 || i >= len(m.Deployments) || !m.Deployments[i].Restricted() {
+		return 0
+	}
+	return 1 << i
+}
+
+// OnlyFor is the bit of the named deployment: zero if it is open, or not one of
+// the model's.
+func (m *Model) OnlyFor(deployment string) Access {
+	return m.Only(slices.IndexFunc(m.Deployments, func(d *Deployment) bool { return d.Name == deployment }))
+}
+
+// May reports whether a caller with this access may use a deployment whose
+// bit is only.
+func (a Access) May(only Access) bool { return only == 0 || a&only != 0 }
+
+// Serves reports whether a caller with this access may use the model at all:
+// one of its deployments is open, or allows the caller.
+func (m *Model) Serves(a Access) bool {
+	if !m.Restricted() {
+		return true
+	}
+	for i := range m.Deployments {
+		if a.May(m.Only(i)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Restricted reports whether any of the model's deployments is restricted.
+func (m *Model) Restricted() bool {
+	return slices.ContainsFunc(m.Deployments, (*Deployment).Restricted)
+}
 
 // RunsJobs reports whether any of the model's deployments runs jobs.
 func (m *Model) RunsJobs() bool {

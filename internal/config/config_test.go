@@ -258,3 +258,87 @@ LLM_DEPLOYMENT_gpt_k8s_ENGINE_CONTINUATION = vllm
 		}
 	}
 }
+
+func TestRestricted(t *testing.T) {
+	c, err := load(t, small+`
+LLM_ROUTER_API_KEY_FILE = /keys
+LLM_MODEL_m_DEPLOYMENTS = d lab
+LLM_DEPLOYMENT_lab_ENGINE_COMMAND = x
+LLM_DEPLOYMENT_lab_ALLOWED_USERS = alice, bob@example.org
+LLM_DEPLOYMENT_lab_ALLOWED_GATEWAYS = gw
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := c.Models[0]
+	d, lab := m.Deployment("d"), m.Deployment("lab")
+	if d.Restricted() || !lab.Restricted() || !slices.Equal(lab.AllowedUsers, []string{"alice", "bob@example.org"}) || len(c.Warnings) != 0 {
+		t.Fatalf("%+v %+v %q", d, lab, c.Warnings)
+	}
+	for _, x := range []struct {
+		user, gateway string
+		vouched, want bool
+	}{
+		{"alice", "", true, true}, {"bob@example.org", "other", true, true}, {"carol", "gw", true, true}, {"carol", "gw", false, true},
+		{"carol", "", true, false}, {"", "", true, false}, {"Alice", "", true, false}, {"gw", "alice", true, false},
+		// A user the caller names itself matches no one.
+		{"alice", "", false, false},
+	} {
+		if got := lab.Allows(x.user, x.gateway, x.vouched); got != x.want || !d.Allows(x.user, x.gateway, x.vouched) {
+			t.Errorf("%q through %q, vouched %v: %v", x.user, x.gateway, x.vouched, got)
+		}
+	}
+	if a := m.Access("alice", "", false); a != 0 {
+		t.Errorf("alice's access, unvouched: %b", a)
+	}
+	if a := m.Access("alice", "", true); a != 2 || !a.May(m.OnlyFor("lab")) || !a.May(m.OnlyFor("d")) || !m.Serves(0) {
+		t.Errorf("alice's access %b", a)
+	}
+	if a := m.Access("carol", "", true); a != 0 || a.May(m.OnlyFor("lab")) || !a.May(m.OnlyFor("d")) || !a.May(m.OnlyFor("gone")) {
+		t.Errorf("carol's access %b", a)
+	}
+}
+
+func TestRestrictedMistakes(t *testing.T) {
+	for _, x := range []struct{ extra, want string }{
+		{"LLM_DEPLOYMENT_m_d_ALLOWED_USERS = $(NOBODY)", "LLM_DEPLOYMENT_m_d_ALLOWED_USERS is set but names no one"},
+		{"LLM_DEPLOYMENT_m_d_ALLOWED_GATEWAYS =", "LLM_DEPLOYMENT_m_d_ALLOWED_GATEWAYS is set but names no one"},
+		{"LLM_DEPLOYMENT_m_d_ALLOWED_USERS = ,", "names no one"},
+		// The model's own knob, though empty, is the one that counts.
+		{"LLM_DEPLOYMENT_d_ALLOWED_USERS = alice\nLLM_DEPLOYMENT_m_d_ALLOWED_USERS = $(NOBODY)", "LLM_DEPLOYMENT_m_d_ALLOWED_USERS is set"},
+		{"LLM_DEPLOYMENT_m_d_ALLOWED_USERS = *@example.org", "wildcards are not supported"},
+	} {
+		_, err := load(t, small+x.extra+"\n")
+		if err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v", x.extra, err)
+		}
+	}
+}
+
+func TestRestrictedWarnings(t *testing.T) {
+	c, err := load(t, small+`
+LLM_ROUTER_DEFAULT_USER = anon
+LLM_DEPLOYMENT_m_d_ALLOWED_USERS = alice anon
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Warnings) != 3 || !strings.Contains(c.Warnings[0], "without LLM_ROUTER_API_KEY_FILE") ||
+		!strings.Contains(c.Warnings[1], "model m: every deployment is restricted") ||
+		!strings.Contains(c.Warnings[2], "LLM_ROUTER_DEFAULT_USER anon") {
+		t.Errorf("%q", c.Warnings)
+	}
+	if m := c.Models[0]; m.Serves(0) || !m.Serves(m.Access("alice", "", true)) {
+		t.Error("Serves")
+	}
+	// With every caller holding a token or key, ALLOWED_USERS can match.
+	c, err = load(t, small+`
+LLM_ROUTER_REQUIRE_TOKEN = true
+LLM_MODEL_m_DEPLOYMENTS = d lab
+LLM_DEPLOYMENT_lab_ENGINE_COMMAND = x
+LLM_DEPLOYMENT_lab_ALLOWED_USERS = alice
+`)
+	if err != nil || len(c.Warnings) != 0 {
+		t.Errorf("%v %q", err, c.Warnings)
+	}
+}

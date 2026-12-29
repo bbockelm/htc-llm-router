@@ -158,13 +158,14 @@ LLM_DEPLOYMENT_m_e_ENGINE_COMMAND = /bin/true`, platform))
 		we := &member{Worker: store.Worker{ID: "we", Model: "m", Deployment: "e"}, ready: true}
 		f.workers = map[string]*member{"wd": wd, "we": we}
 		ready := []sched.WorkerStat{
-			{ID: "wd", Speed: slow, Reliable: true},
-			{ID: "we", Speed: fast, Reliable: true, Inflight: 1},
+			{ID: "wd", Key: perf.Key{Model: "m", Deployment: "d"}, Speed: slow, Reliable: true},
+			{ID: "we", Key: perf.Key{Model: "m", Deployment: "e"}, Speed: fast, Reliable: true, Inflight: 1},
 		}
 		deps := []supply{{name: "d", ready: 1, speed: slow}, {name: "e", ready: 1, speed: fast}}
+		inService := []float64{slow, fast}
 		now := time.Now()
-		f.shrink(m, c.d, slow+fast, slices.Clone(ready), deps, now)
-		f.shrink(m, c.d, slow+fast, slices.Clone(ready), deps, now.Add(f.cfg.Scaling.IdleTimeout.D()))
+		f.shrink(m, []demand{c.d}, time.Time{}, deps, inService, slices.Clone(ready), now)
+		f.shrink(m, []demand{c.d}, time.Time{}, deps, inService, slices.Clone(ready), now.Add(f.cfg.Scaling.IdleTimeout.D()))
 		var gone []string
 		for _, w := range []*member{wd, we} {
 			if !w.drainBy.IsZero() {

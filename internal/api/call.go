@@ -94,7 +94,7 @@ func newCall(s *Server, api string, caller auth.Caller, class sched.Class, m *co
 	for _, p := range parts {
 		c.bytes += len(p)
 	}
-	r := &sched.Request{ID: rand.Text(), User: user, Gateway: caller.Gateway, Vouched: caller.Kind != auth.Anonymous, Model: m.Name, Class: class}
+	r := &sched.Request{ID: rand.Text(), User: user, Gateway: caller.Gateway, Vouched: caller.Vouched(), Model: m.Name, Class: class}
 	r.PromptTokens = min(s.Book.EstimateTokens(m.Name, c.bytes), m.ContextLength)
 	if api != config.APIEmbeddings {
 		r.Prefix = kvhash.Chain(cacheSalt(m, user), parts...)
@@ -217,6 +217,8 @@ func (s *Server) run(w http.ResponseWriter, r *http.Request, c *call) (code int)
 			return statusClientGone
 		case errors.As(err, &throttled):
 			return fail(http.StatusTooManyRequests, "rate_limit_error", throttled.Reason, throttled.RetryAfter)
+		case errors.Is(err, sched.ErrForbidden):
+			return fail(http.StatusForbidden, "permission_error", err.Error(), 0)
 		default:
 			return fail(http.StatusServiceUnavailable, "overloaded_error", err.Error(), time.Minute)
 		}

@@ -31,8 +31,8 @@ func TestGrow(t *testing.T) {
 		{"minimum", 2, 4, demand{}, []supply{spark}, []string{"spark", "spark"}},
 		{"first request", 0, 4, demand{batchCount: 1, batchQueue: 0.001, startup: start}, []supply{spark}, []string{"spark"}},
 		{"a request went to another model", 0, 4, demand{wanted: true}, []supply{spark}, []string{"spark"}},
-		{"a warm lease", 0, 4, demand{leases: []WarmLease{{Model: "m", User: "u"}}}, []supply{spark}, []string{"spark"}},
-		{"a warm lease with a worker", 0, 4, demand{leases: []WarmLease{{Model: "m", User: "u"}}}, []supply{with(spark, func(s *supply) { s.ready = 1 })}, nil},
+		{"a warm lease", 0, 4, demand{leased: true}, []supply{spark}, []string{"spark"}},
+		{"a warm lease with a worker", 0, 4, demand{leased: true}, []supply{with(spark, func(s *supply) { s.ready = 1 })}, nil},
 		{"interactive rate", 0, 8, demand{interactiveRate: 1}, []supply{with(spark, func(s *supply) { s.ready = 1 })}, []string{"spark"}},
 		{"idle jobs are capped", 0, 8, demand{interactiveRate: 9}, []supply{spark}, []string{"spark", "spark"}},
 		{"capped, then the next deployment", 0, 8, demand{interactiveRate: 1.2}, []supply{spark, mini}, []string{"spark", "spark", "mini", "mini"}},
@@ -47,7 +47,7 @@ func TestGrow(t *testing.T) {
 			[]supply{with(spark, func(s *supply) { s.pending, s.idle, s.stuck, s.blocked = 1, 1, 1, true }), mini}, []string{"mini"}},
 		{"everything blocked", 1, 4, demand{interactiveCount: 1}, []supply{with(spark, func(s *supply) { s.blocked = true })}, nil},
 	} {
-		if got := grow(scaling, x.min, x.max, x.d, x.deps); !slices.Equal(got, x.want) {
+		if got := grow(scaling, x.min, x.max, []demand{x.d}, x.deps); !slices.Equal(got, x.want) {
 			t.Errorf("%s: got %v, want %v", x.name, got, x.want)
 		}
 	}
@@ -65,8 +65,84 @@ func TestSurplus(t *testing.T) {
 		{"needed", demand{interactiveRate: 0.6}, 2, 1, false},
 		{"not needed", demand{interactiveRate: 0.4}, 2, 1, true},
 		{"batch in progress counts", demand{batchRate: 0.6}, 2, 1, false},
+		{"a warm lease keeps the last worker", demand{leased: true}, 1, 1, false},
+		{"but not two", demand{leased: true}, 2, 1, true},
 	} {
-		if got := surplus(scaling, x.d, x.capacity, x.speed); got != x.want {
+		if got := surplus(scaling, []demand{x.d}, []supply{{name: "d"}}, []float64{x.capacity - x.speed}); got != x.want {
+			t.Errorf("%s: %v", x.name, got)
+		}
+	}
+}
+
+// lab allows some callers, whose demands have access 1; spare and shared are
+// open, and others' demands have access 0.
+func TestGrowRestricted(t *testing.T) {
+	lab := supply{name: "lab", only: 1, max: 4, speed: 1}
+	lab2 := supply{name: "lab2", only: 2, max: 4, speed: 1}
+	shared := supply{name: "shared", max: 4, speed: 1}
+	spare := supply{name: "spare", max: 4, speed: 1}
+	with := func(s supply, f func(*supply)) supply { f(&s); return s }
+	others := demand{access: 0, interactiveCount: 1, interactiveQueue: 0.001}
+	labs := demand{access: 1, interactiveCount: 1, interactiveQueue: 0.001}
+
+	for _, x := range []struct {
+		name     string
+		min, max int
+		ds       []demand
+		deps     []supply
+		want     []string
+	}{
+		{"others start the open deployment, not the lab listed first", 0, 4, []demand{others}, []supply{lab, shared}, []string{"shared"}},
+		{"the lab's callers start the lab", 0, 4, []demand{labs}, []supply{lab, shared}, []string{"lab"}},
+		{"the lab's callers take the order as it is", 0, 4, []demand{labs}, []supply{shared, lab}, []string{"shared"}},
+		{"others' load does not grow the lab", 0, 8, []demand{{interactiveRate: 9}},
+			[]supply{lab, with(shared, func(s *supply) { s.max, s.ready = 1, 1 })}, nil},
+		{"only the lab can start", 0, 4, []demand{others}, []supply{lab, with(shared, func(s *supply) { s.blocked = true })}, nil},
+		{"a stuck job gives way to the next deployment the callers may use", 0, 1, []demand{others},
+			[]supply{with(shared, func(s *supply) { s.pending, s.idle, s.stuck, s.blocked = 1, 1, 1, true }), lab, spare}, []string{"spare"}},
+		{"the minimum goes to an open deployment", 1, 4, nil, []supply{lab, shared}, []string{"shared"}},
+		{"the minimum of a model with only restricted deployments", 1, 4, nil, []supply{lab}, []string{"lab"}},
+		{"the lab's room does not serve others", 0, 8, []demand{{interactiveRate: 0.4}},
+			[]supply{with(lab, func(s *supply) { s.ready = 2 }), shared}, []string{"shared"}},
+		{"open capacity others need is not the lab's callers'", 0, 8,
+			[]demand{{access: 1, interactiveRate: 0.5}, {interactiveRate: 0.5}},
+			[]supply{lab, with(shared, func(s *supply) { s.ready = 1 })}, []string{"lab"}},
+		{"a request that went elsewhere starts what its callers may use", 0, 4, []demand{{wanted: true}}, []supply{lab, shared}, []string{"shared"}},
+		{"each lab grows for its own callers", 0, 4, []demand{{access: 2, interactiveCount: 1}}, []supply{lab, lab2, shared}, []string{"lab2"}},
+		{"a restricted fixed address does not serve others", 0, 4, []demand{{interactiveRate: 0.4}},
+			[]supply{shared, {name: "k", only: 1, fixed: true, ready: 1, speed: 1}}, []string{"shared"}},
+		{"it serves the lab's callers", 0, 4, []demand{{access: 1, interactiveRate: 0.4}},
+			[]supply{shared, {name: "k", only: 1, fixed: true, ready: 1, speed: 1}}, nil},
+		{"a warm lease starts what its holder may use", 0, 4, []demand{{access: 1, leased: true}}, []supply{lab, shared}, []string{"lab"}},
+		{"others' warm lease does not start the lab", 0, 4, []demand{{leased: true}}, []supply{lab, shared}, []string{"shared"}},
+		{"nor does the lab's worker keep it", 0, 4, []demand{{leased: true}}, []supply{with(lab, func(s *supply) { s.ready = 1 }), shared}, []string{"shared"}},
+		{"a warm lease on what its holder may not use starts nothing", 0, 4, []demand{{leased: true}}, []supply{lab}, nil},
+	} {
+		if got := grow(scaling, x.min, x.max, x.ds, x.deps); !slices.Equal(got, x.want) {
+			t.Errorf("%s: got %v, want %v", x.name, got, x.want)
+		}
+	}
+}
+
+func TestSurplusRestricted(t *testing.T) {
+	deps := []supply{{name: "lab", only: 1}, {name: "shared"}}
+	for _, x := range []struct {
+		name string
+		ds   []demand
+		free []float64
+		want bool
+	}{
+		{"the lab's worker, with only others' load", []demand{{interactiveRate: 0.4}}, []float64{0, 1}, true},
+		{"the last open worker, though the lab has room", []demand{{inflight: 1}}, []float64{2, 0}, false},
+		{"the lab's worker, with the open one busy with others", []demand{{interactiveRate: 0.5}, {access: 1, interactiveRate: 0.3}},
+			[]float64{0, 1}, false},
+		{"the lab's worker, with room on the open one", []demand{{interactiveRate: 0.2}, {access: 1, interactiveRate: 0.2}},
+			[]float64{0, 1}, true},
+		{"the last worker a lease's holder may use", []demand{{access: 1, leased: true}}, []float64{0, 0}, false},
+		{"the lab's worker, with others' lease on the open one", []demand{{leased: true}}, []float64{0, 1}, true},
+		{"the open worker, with others' lease, though the lab has room", []demand{{leased: true}}, []float64{1, 0}, false},
+	} {
+		if got := surplus(scaling, x.ds, deps, x.free); got != x.want {
 			t.Errorf("%s: %v", x.name, got)
 		}
 	}

@@ -73,7 +73,8 @@ the secret, which starts with `htcllm_`, is shown once. A token is either
   not apply.
 - a **gateway token**, for a front end such as LiteLLM, with a name such as
   `litellm-chtc`. Its requests name their user in `LLM_ROUTER_USER_HEADERS`, and
-  the gateway's name goes with each request to the scheduler and the log.
+  the gateway's name goes with each request to the scheduler and the log. It is
+  the name a deployment's `ALLOWED_GATEWAYS` matches.
 
 A token may be limited to some models (`models`, default `*`; an empty list is
 refused) and allowed to warm some of those (`warm`, default none). It may expire,
