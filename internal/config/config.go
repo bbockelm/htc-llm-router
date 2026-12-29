@@ -197,9 +197,11 @@ type Model struct {
 	ReferenceHardware string `knob:"REFERENCE_HARDWARE"`
 	// Fallback lists the tags of models that may answer an interactive
 	// request for this one, in order of preference, once it has waited
-	// FallbackAfter and this model has no ready worker.
-	Fallback      []string  `knob:"FALLBACK"`
-	FallbackAfter *Duration `knob:"FALLBACK_AFTER"`
+	// FallbackAfter and this model has no ready worker, or, with
+	// FallbackWhenBusy, no free slot.
+	Fallback         []string  `knob:"FALLBACK"`
+	FallbackAfter    *Duration `knob:"FALLBACK_AFTER"`
+	FallbackWhenBusy bool      `knob:"FALLBACK_WHEN_BUSY"`
 	// Fallbacks are the models Fallback names.
 	Fallbacks []*Model
 	// Deployments are listed by tag in LLM_MODEL_<tag>_DEPLOYMENTS.
@@ -483,6 +485,9 @@ func (c *Config) validate() error {
 			bad("LLM_MODEL_%s_DEPLOYMENTS lists no deployments", m.Tag)
 		}
 		m.Fallbacks = nil
+		if m.FallbackWhenBusy && len(m.Fallback) == 0 {
+			bad("LLM_MODEL_%s_FALLBACK_WHEN_BUSY needs LLM_MODEL_%[1]s_FALLBACK", m.Tag)
+		}
 		for _, tag := range m.Fallback {
 			fb := byTag[strings.ToUpper(tag)]
 			switch {

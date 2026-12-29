@@ -291,6 +291,37 @@ func TestRequestsThatDoNotFallBack(t *testing.T) {
 	}
 }
 
+// With FALLBACK_WHEN_BUSY, a request waiting for big's busy worker falls back.
+func TestChatFallsBackFromABusyModel(t *testing.T) {
+	cfg := loadFallbackConfig(t)
+	cfg.Model("big").FallbackWhenBusy = true
+	synctest.Test(t, func(t *testing.T) {
+		e := newFallbackEnv(t, cfg)
+		e.worker("big")
+		e.worker("small")
+		hold, err := e.sched.Acquire(t.Context(), &sched.Request{ID: "hold", User: "other", Model: "big", Class: sched.Interactive, PromptTokens: 1, ExpectedOutput: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hold.Release(sched.Succeeded)
+		got := e.post("/v1/chat/completions", "interactive", chatBody(false, "hello"))
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		if w := answered(got); w != nil {
+			t.Fatalf("answered before the fallback wait by %s", w.Header().Get("X-HTC-Model"))
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		w := answered(got)
+		if w == nil || w.Code != http.StatusOK {
+			t.Fatalf("got %v", w)
+		}
+		if h := w.Header(); h.Get("X-HTC-Model") != "small" || h.Get("X-HTC-Fallback-From") != "big" {
+			t.Errorf("headers %v", h)
+		}
+	})
+}
+
 // The client leaving while the request may fall back leaves nothing behind.
 func TestClientLeavesWhileWaitingToFallBack(t *testing.T) {
 	cfg := loadFallbackConfig(t)

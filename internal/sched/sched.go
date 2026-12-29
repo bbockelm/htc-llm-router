@@ -434,9 +434,11 @@ func (s *Scheduler) fallBack(r *Request, now time.Time) {
 	if !r.due || from == nil || !from.queued(r) {
 		return
 	}
-	for _, w := range from.workers {
-		if w.state == Ready {
-			return
+	if !r.FallbackWhenBusy {
+		for _, w := range from.workers {
+			if w.state == Ready {
+				return
+			}
 		}
 	}
 	for _, a := range r.Fallbacks {
