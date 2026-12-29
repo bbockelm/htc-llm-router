@@ -68,6 +68,14 @@ type API struct {
 	TLSKey        string `knob:"API_TLS_KEY"`
 	// KeyFile holds the bearer keys the front end may present, one per line.
 	KeyFile string `knob:"API_KEY_FILE"`
+	// RequireToken refuses requests without an API token or key.
+	RequireToken bool `knob:"REQUIRE_TOKEN"`
+	// WarmMax bounds a warm lease. WarmMaxLeases bounds the leases in force,
+	// and WarmMaxLeasesPerToken those one token holds, since a gateway token
+	// may name any user.
+	WarmMax               Duration `knob:"WARM_MAX"`
+	WarmMaxLeases         int      `knob:"WARM_MAX_LEASES"`
+	WarmMaxLeasesPerToken int      `knob:"WARM_MAX_LEASES_PER_TOKEN"`
 	// UserHeaders are tried in order; the first one present names the user.
 	UserHeaders     []string `knob:"USER_HEADERS"`
 	DefaultUser     string   `knob:"DEFAULT_USER"`
@@ -311,6 +319,9 @@ func (c *Config) setDefaults() {
 	def(&a.MaxBodyBytes, 64<<20)
 	def(&a.Keepalive, Duration(15*time.Second))
 	def(&a.MaxAttempts, 4)
+	def(&a.WarmMax, Duration(time.Hour))
+	def(&a.WarmMaxLeases, 500)
+	def(&a.WarmMaxLeasesPerToken, 20)
 	if len(a.UserHeaders) == 0 {
 		a.UserHeaders = []string{"X-HTC-User"}
 	}
@@ -412,6 +423,12 @@ func (c *Config) validate() error {
 	}
 	if c.API.MaxAttempts < 1 {
 		bad("LLM_ROUTER_MAX_ATTEMPTS must be at least 1")
+	}
+	if c.API.WarmMax.D() < time.Second {
+		bad("LLM_ROUTER_WARM_MAX must be at least a second")
+	}
+	if c.API.WarmMaxLeases < 1 || c.API.WarmMaxLeasesPerToken < 1 {
+		bad("LLM_ROUTER_WARM_MAX_LEASES and LLM_ROUTER_WARM_MAX_LEASES_PER_TOKEN must be at least 1")
 	}
 	if c.Workers.Listen == "" && len(c.Workers.CCB.Brokers) == 0 && slices.ContainsFunc(c.Models, (*Model).RunsJobs) {
 		bad("set LLM_ROUTER_WORKER_LISTEN, CCB_ADDRESS or both; otherwise no worker can connect")

@@ -17,6 +17,8 @@ type demand struct {
 	// model, and wanted says that was within the idle timeout.
 	fellBack time.Time
 	wanted   bool
+	// leases are the warm leases in force; any keeps a worker.
+	leases []WarmLease
 	// fixed is the speed of the deployments at fixed addresses in service,
 	// which are not in the supply.
 	fixed float64
@@ -61,7 +63,7 @@ func grow(c config.Scaling, minWorkers, maxWorkers int, d demand, deps []supply)
 		capacity += float64(s.ready+s.pending-s.stuck) * s.speed
 	}
 	need := required(c, d, capacity)
-	wanted := d.interactiveCount+d.batchCount > 0 || d.wanted
+	wanted := d.interactiveCount+d.batchCount > 0 || d.wanted || len(d.leases) > 0
 	deps = append([]supply(nil), deps...)
 	var add []string
 	for total < maxWorkers && (total < minWorkers || capacity+negligible < need || (total == 0 && wanted)) {

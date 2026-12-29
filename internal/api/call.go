@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bbockelm/htc-llm-router/internal/auth"
 	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/kvhash"
 	"github.com/bbockelm/htc-llm-router/internal/sched"
@@ -49,6 +50,7 @@ type call struct {
 	// fellBackFrom is the model asked for, if another one answers.
 	fellBackFrom *config.Model
 	user         string
+	gateway      string
 	class        sched.Class
 	body         body
 	req          *sched.Request
@@ -70,8 +72,9 @@ type call struct {
 	resumes int
 }
 
-func newCall(s *Server, api, user string, class sched.Class, m *config.Model, b body) *call {
-	c := &call{s: s, api: api, model: m, user: user, class: class, body: b, start: time.Now()}
+func newCall(s *Server, api string, caller auth.Caller, class sched.Class, m *config.Model, b body) *call {
+	user := caller.User
+	c := &call{s: s, api: api, model: m, user: user, gateway: caller.Gateway, class: class, body: b, start: time.Now()}
 	c.streaming = b.boolean("stream") && api != config.APIEmbeddings
 	c.hold = c.streaming && class == sched.Batch
 
@@ -91,7 +94,7 @@ func newCall(s *Server, api, user string, class sched.Class, m *config.Model, b 
 	for _, p := range parts {
 		c.bytes += len(p)
 	}
-	r := &sched.Request{ID: rand.Text(), User: user, Model: m.Name, Class: class}
+	r := &sched.Request{ID: rand.Text(), User: user, Gateway: caller.Gateway, Vouched: caller.Kind != auth.Anonymous, Model: m.Name, Class: class}
 	r.PromptTokens = min(s.Book.EstimateTokens(m.Name, c.bytes), m.ContextLength)
 	if api != config.APIEmbeddings {
 		r.Prefix = kvhash.Chain(cacheSalt(m, user), parts...)
@@ -101,7 +104,7 @@ func newCall(s *Server, api, user string, class sched.Class, m *config.Model, b 
 		r.FallbackAfter, r.FallbackWhenBusy = m.FallbackAfter.D(), m.FallbackWhenBusy
 		for _, fb := range m.Fallbacks {
 			n := s.Book.EstimateTokens(fb.Name, c.bytes)
-			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength {
+			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength || !caller.MayUse(fb) {
 				continue
 			}
 			r.Fallbacks = append(r.Fallbacks, sched.Alternative{Model: fb.Name, Prefix: kvhash.Chain(cacheSalt(fb, user), parts...), PromptTokens: n,
@@ -172,7 +175,7 @@ func (c *call) headers(h http.Header) {
 
 // run sees a request through and returns its status code.
 func (s *Server) run(w http.ResponseWriter, r *http.Request, c *call) (code int) {
-	log := s.Log.With("request", c.req.ID, "user", c.user, "model", c.model.Name, "class", c.class.String())
+	log := s.Log.With("request", c.req.ID, "user", c.user, "gateway", c.gateway, "model", c.model.Name, "class", c.class.String())
 	if c.streaming {
 		c.out = newClientStream(w, s.Config.API.Keepalive.D(), c.headers)
 		defer c.out.close()

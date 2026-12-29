@@ -60,6 +60,11 @@ type Fleet struct {
 	fbMu     sync.Mutex
 	fellBack map[string]time.Time
 
+	leaseMu sync.Mutex
+	leases  map[leaseKey]WarmLease
+	// endedTokens are the API tokens revoked while the router runs.
+	endedTokens map[string]bool
+
 	// fixed are the deployments at fixed addresses, each one worker.
 	fixed   []*fixedDep
 	started time.Time
@@ -113,7 +118,7 @@ func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, 
 		kick: make(chan struct{}, 1), quarantined: make(chan string, 64),
 		workers: map[string]*member{}, deps: map[string]*depState{},
 		surplus: map[string]time.Time{}, strikes: map[string][]time.Time{},
-		fellBack: map[string]time.Time{}, started: time.Now(),
+		fellBack: map[string]time.Time{}, leases: map[leaseKey]WarmLease{}, endedTokens: map[string]bool{}, started: time.Now(),
 	}
 	for _, m := range cfg.Models {
 		for _, d := range m.Deployments {
@@ -731,6 +736,36 @@ func encode(e tunnel.Endpoints) string {
 
 func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	now := time.Now()
+	p := f.plan(m, now)
+	d, add := p.d, p.add
+	priority := 0
+	if d.interactiveCount > 0 || d.wanted || len(d.leases) > 0 {
+		priority = 10
+	}
+	for _, name := range add {
+		if err := f.submit(ctx, m, m.Deployment(name), p.avoid, priority); err != nil {
+			f.met.PoolErrors.WithLabelValues("submit").Inc()
+			f.log.Error("cannot submit worker", "model", m.Name, "deployment", name, "err", err)
+			break
+		}
+	}
+	if len(add) == 0 {
+		f.shrink(m, d, p.capacity, p.ready, p.deps, now)
+	}
+}
+
+// planned is what the scaler makes of a model's load.
+type planned struct {
+	d        demand
+	capacity float64
+	ready    []sched.WorkerStat
+	deps     []supply
+	// add lists the deployments to submit a worker to.
+	add   []string
+	avoid []string
+}
+
+func (f *Fleet) plan(m *config.Model, now time.Time) planned {
 	st := f.sched.Stats(m.Name)
 	d := demand{
 		interactiveRate: st.Rate[sched.Interactive], batchRate: st.Rate[sched.Batch],
@@ -741,6 +776,7 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	d.fellBack = f.fellBack[m.Name]
 	f.fbMu.Unlock()
 	d.wanted = !d.fellBack.IsZero() && now.Sub(d.fellBack) < f.cfg.Scaling.IdleTimeout.D()
+	d.leases = f.leasesOn(m.Name, now)
 	capacity := 0.0
 	var ready []sched.WorkerStat
 	for _, w := range st.Workers {
@@ -762,21 +798,14 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	add := grow(f.cfg.Scaling, m.MinWorkers, m.MaxWorkers, d, deps)
 	avoid := f.avoid(now)
 	f.mu.Unlock()
+	return planned{d: d, capacity: capacity, ready: ready, deps: deps, add: add, avoid: avoid}
+}
 
-	priority := 0
-	if d.interactiveCount > 0 || d.wanted {
-		priority = 10
-	}
-	for _, name := range add {
-		if err := f.submit(ctx, m, m.Deployment(name), avoid, priority); err != nil {
-			f.met.PoolErrors.WithLabelValues("submit").Inc()
-			f.log.Error("cannot submit worker", "model", m.Name, "deployment", name, "err", err)
-			break
-		}
-	}
-	if len(add) == 0 {
-		f.shrink(m, d, capacity, ready, deps, now)
-	}
+// WillStart reports whether the scaler is about to submit a worker for the
+// model.
+func (f *Fleet) WillStart(model string) bool {
+	m := f.cfg.Model(model)
+	return m != nil && len(f.plan(m, time.Now()).add) > 0
 }
 
 func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deployment, avoid []string, priority int) error {
@@ -853,7 +882,7 @@ func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sche
 	// to do, then the least reliable one, then the slowest one. A worker goes
 	// only if the load fits without it.
 	var victim *member
-	if total > m.MinWorkers {
+	if total > max(m.MinWorkers, min(len(d.leases), 1)) {
 		if surplus(f.cfg.Scaling, d, capacity, 0) && (len(ready) > 0 || d.interactiveCount+d.batchCount == 0) {
 			for _, w := range f.workers {
 				if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle &&

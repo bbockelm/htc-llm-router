@@ -11,7 +11,7 @@ func (s *Server) Publish(ad *classad.ClassAd, url string) {
 	ad.InsertAttrString("LLMRouterURL", url)
 	var names, models []classad.Value
 	var workers, running, queued int64
-	for _, e := range s.entries() {
+	for _, e := range s.entries(nil) {
 		if e.Root != "" {
 			continue
 		}

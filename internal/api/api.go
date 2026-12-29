@@ -4,22 +4,19 @@
 package api
 
 import (
-	"bufio"
 	"bytes"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
+	"github.com/bbockelm/htc-llm-router/internal/auth"
 	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/fleet"
 	"github.com/bbockelm/htc-llm-router/internal/metrics"
@@ -36,29 +33,24 @@ type Server struct {
 	Members func() []fleet.Member
 	Metrics *metrics.Metrics
 	Log     *slog.Logger
-	// Keys are the bearer keys accepted; with none, everyone is let in.
-	Keys    []string
-	Started time.Time
+	// Auth identifies callers; nil lets everyone in, as Auth does with no
+	// keys or tokens.
+	Auth *auth.Authenticator
+	// Warm and Leases start and list warm leases; nil refuses them.
+	// EndToken ends a revoked token's leases. WillStart reports whether a
+	// worker of a model is about to be submitted.
+	Warm      func(fleet.WarmLease) (fleet.WarmLease, error)
+	Leases    func() []fleet.WarmLease
+	EndToken  func(token string)
+	WillStart func(model string) bool
+	Started   time.Time
 }
 
-// LoadKeys reads one key per line, ignoring blank lines and # comments.
-func LoadKeys(file string) ([]string, error) {
-	f, err := os.Open(file) //nolint:gosec // the operator names the file
-	if err != nil {
-		return nil, err
+func (s *Server) authenticator() *auth.Authenticator {
+	if s.Auth != nil {
+		return s.Auth
 	}
-	defer func() { _ = f.Close() }()
-	var keys []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		if k := strings.TrimSpace(sc.Text()); k != "" && !strings.HasPrefix(k, "#") {
-			keys = append(keys, k)
-		}
-	}
-	if len(keys) == 0 && sc.Err() == nil {
-		return nil, fmt.Errorf("%s holds no keys", file)
-	}
-	return keys, sc.Err()
+	return auth.New(s.Config.API, nil, nil)
 }
 
 // Handler serves the inference APIs.
@@ -75,32 +67,34 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("GET /v1/models", s.models)
 	mux.HandleFunc("GET /v1/models/{id...}", s.model)
+	// Model names may hold slashes, so the action is the last element.
+	mux.HandleFunc("POST /v1/models/{id...}", func(w http.ResponseWriter, r *http.Request) {
+		if id, ok := strings.CutSuffix(r.PathValue("id"), "/warm"); ok {
+			s.warm(w, r, id)
+			return
+		}
+		writeError(w, false, http.StatusNotFound, "not_found", "no such endpoint")
+	})
+	a := s.authenticator()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/healthz" {
 			_, _ = io.WriteString(w, "ok\n")
 			return
 		}
-		if !s.allowed(r) {
-			writeError(w, r.URL.Path == "/v1/messages", http.StatusUnauthorized, "authentication_error", "invalid API key")
+		c, err := a.Identify(r)
+		if err != nil {
+			var ae *auth.Error
+			if !errors.As(err, &ae) {
+				ae = &auth.Error{Status: http.StatusInternalServerError, Type: "api_error", Msg: err.Error()}
+			}
+			if ae.Status >= 500 {
+				s.Log.Error("cannot identify caller", "err", err)
+			}
+			writeError(w, r.URL.Path == "/v1/messages", ae.Status, ae.Type, ae.Msg)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		mux.ServeHTTP(w, r.WithContext(auth.WithCaller(r.Context(), c)))
 	})
-}
-
-func (s *Server) allowed(r *http.Request) bool {
-	if len(s.Keys) == 0 {
-		return true
-	}
-	got := r.Header.Get("X-Api-Key")
-	if b, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-		got = b
-	}
-	ok := 0
-	for _, k := range s.Keys {
-		ok |= subtle.ConstantTimeCompare([]byte(k), []byte(got))
-	}
-	return ok == 1
 }
 
 // errorBody formats an error the way the API's clients expect.
@@ -120,35 +114,6 @@ func writeError(w http.ResponseWriter, anthropic bool, status int, kind, msg str
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_, _ = w.Write(append(errorBody(anthropic, kind, msg), '\n'))
-}
-
-// user identifies the requester from the front end's headers. A header given
-// twice with different names is refused: a proxy that passes on the client's
-// headers may have added its own.
-func (s *Server) user(r *http.Request) (string, error) {
-	for _, h := range s.Config.API.UserHeaders {
-		u := ""
-		for _, v := range r.Header.Values(h) {
-			v = strings.TrimSpace(v)
-			if v == "" || v == u {
-				continue
-			}
-			if u != "" {
-				return "", fmt.Errorf("more than one user in %s", h)
-			}
-			if len(v) > 256 || strings.ContainsFunc(v, func(c rune) bool { return !unicode.IsPrint(c) }) {
-				return "", fmt.Errorf("bad user name in %s", h)
-			}
-			u = v
-		}
-		if u != "" {
-			return u, nil
-		}
-	}
-	if u := s.Config.API.DefaultUser; u != "" {
-		return u, nil
-	}
-	return "", fmt.Errorf("no user: the front end must set %s", strings.Join(s.Config.API.UserHeaders, " or "))
 }
 
 // class reads the priority header. Of several values the least urgent wins,
@@ -188,9 +153,9 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
 		writeError(w, anthropic, status, kind, fmt.Sprintf(f, a...))
 	}
 
-	user, err := s.user(r)
-	if err != nil {
-		refuse(http.StatusBadRequest, "invalid_request_error", "%v", err)
+	caller := auth.From(r.Context())
+	if caller.User == "" {
+		refuse(http.StatusBadRequest, "invalid_request_error", "%v", s.authenticator().NoUser())
 		return
 	}
 	cl, err := s.class(r)
@@ -221,12 +186,16 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
 		return
 	}
 	model = m.Name
+	if !caller.MayUse(m) {
+		refuse(http.StatusForbidden, "permission_error", "this API key may not use model %s", m.Name)
+		return
+	}
 	if !slices.Contains(m.APIs, api) {
 		refuse(http.StatusBadRequest, "invalid_request_error", "model %s does not support the %s API", m.Name, api)
 		return
 	}
 	b.set("model", m.Name)
-	c := newCall(s, api, user, cl, m, b)
+	c := newCall(s, api, caller, cl, m, b)
 	code = s.run(w, r, c)
 	model = c.model.Name
 }
@@ -257,33 +226,15 @@ type modelEntry struct {
 	Availability  availability `json:"availability"`
 }
 
-func (s *Server) entries() []modelEntry {
+// entries describes the models, those the caller may use if keep is not nil.
+func (s *Server) entries(keep func(*config.Model) bool) []modelEntry {
 	members := s.Members()
 	var out []modelEntry
 	for _, m := range s.Config.Models {
-		a := availability{State: "cold"}
-		st := s.Sched.Stats(m.Name)
-		for _, w := range st.Workers {
-			if w.State == sched.Ready.String() {
-				a.Workers++
-				a.Slots += w.Slots
-			}
-			a.Running += w.Inflight
+		if keep != nil && !keep(m) {
+			continue
 		}
-		for _, n := range st.Queued {
-			a.Queued += n
-		}
-		for _, w := range members {
-			if w.Model == m.Name && w.Pending() {
-				a.Pending++
-			}
-		}
-		switch {
-		case a.Workers > 0:
-			a.State = "ready"
-		case a.Pending > 0:
-			a.State = "starting"
-		}
+		a := s.availability(m, members)
 		e := modelEntry{ID: m.Name, Object: "model", Created: s.Started.Unix(), OwnedBy: "htcondor", Description: m.Description,
 			ContextLength: m.ContextLength, MaxModelLen: m.ContextLength, APIs: m.APIs, Availability: a}
 		out = append(out, e)
@@ -295,7 +246,36 @@ func (s *Server) entries() []modelEntry {
 	return out
 }
 
-func writeJSON(w http.ResponseWriter, v any) {
+func (s *Server) availability(m *config.Model, members []fleet.Member) availability {
+	a := availability{State: "cold"}
+	st := s.Sched.Stats(m.Name)
+	for _, w := range st.Workers {
+		if w.State == sched.Ready.String() {
+			a.Workers++
+			a.Slots += w.Slots
+		}
+		a.Running += w.Inflight
+	}
+	for _, n := range st.Queued {
+		a.Queued += n
+	}
+	for _, w := range members {
+		if w.Model == m.Name && w.Pending() {
+			a.Pending++
+		}
+	}
+	switch {
+	case a.Workers > 0:
+		a.State = "ready"
+	case a.Pending > 0:
+		a.State = "starting"
+	}
+	return a
+}
+
+func writeJSON(w http.ResponseWriter, v any) { writeJSONStatus(w, http.StatusOK, v) }
+
+func writeJSONStatus(w http.ResponseWriter, status int, v any) {
 	var b bytes.Buffer
 	e := json.NewEncoder(&b)
 	e.SetIndent("", "  ")
@@ -304,15 +284,16 @@ func writeJSON(w http.ResponseWriter, v any) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
 	_, _ = w.Write(b.Bytes())
 }
 
-func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, map[string]any{"object": "list", "data": s.entries()})
+func (s *Server) models(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]any{"object": "list", "data": s.entries(auth.From(r.Context()).MayUse)})
 }
 
 func (s *Server) model(w http.ResponseWriter, r *http.Request) {
-	for _, e := range s.entries() {
+	for _, e := range s.entries(auth.From(r.Context()).MayUse) {
 		if e.ID == r.PathValue("id") {
 			writeJSON(w, e)
 			return
@@ -329,13 +310,17 @@ func (s *Server) Status(w http.ResponseWriter, _ *http.Request) {
 		Users     []sched.UserStat   `json:"users"`
 	}
 	var ms []load
-	for _, e := range s.entries() {
+	for _, e := range s.entries(nil) {
 		if e.Root == "" {
 			st := s.Sched.Stats(e.ID)
 			ms = append(ms, load{e, st.Workers, st.Users})
 		}
 	}
+	var leases []fleet.WarmLease
+	if s.Leases != nil {
+		leases = s.Leases()
+	}
 	writeJSON(w, map[string]any{
-		"models": ms, "workers": s.Members(), "profiles": s.Book.All(),
+		"models": ms, "workers": s.Members(), "profiles": s.Book.All(), "warm_leases": leases,
 	})
 }

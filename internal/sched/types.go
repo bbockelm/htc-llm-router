@@ -76,10 +76,15 @@ func (e *ThrottledError) Error() string { return e.Reason }
 // Request is one client request. The caller fills in the exported fields and
 // keeps the same Request across attempts.
 type Request struct {
-	ID    string
-	User  string
-	Model string
-	Class Class
+	ID   string
+	User string
+	// Gateway names the front end that vouched for User, if any.
+	Gateway string
+	// Vouched says a token or key vouched for User; an anonymous caller
+	// names itself.
+	Vouched bool
+	Model   string
+	Class   Class
 	// Prefix is the prompt's kvhash chain.
 	Prefix []uint64
 	// PromptTokens is an estimate. ExpectedOutput is the usual for the class.

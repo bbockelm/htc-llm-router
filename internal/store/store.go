@@ -1,5 +1,6 @@
 // Package store keeps the router's state in SQLite: performance profiles,
-// benchmark history, fairshare usage and the workers it has submitted.
+// benchmark history, fairshare usage, the workers it has submitted and the
+// API tokens it accepts.
 package store
 
 import (
@@ -63,7 +64,12 @@ ALTER TABLE usage_history ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_history ADD COLUMN output_tokens INTEGER NOT NULL DEFAULT 0;`, `
 -- Startup times recorded before this counted the whole run of a worker that
 -- reconnected after the router restarted; they are measured again.
-ALTER TABLE profiles ADD COLUMN startup_measured INTEGER NOT NULL DEFAULT 0;`,
+ALTER TABLE profiles ADD COLUMN startup_measured INTEGER NOT NULL DEFAULT 0;`, `
+CREATE TABLE api_tokens (
+	id TEXT PRIMARY KEY, hash BLOB NOT NULL UNIQUE, kind TEXT NOT NULL, user TEXT NOT NULL, gateway TEXT NOT NULL,
+	note TEXT NOT NULL, models TEXT NOT NULL, warm TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+	expires_at INTEGER NOT NULL, last_used INTEGER NOT NULL, revoked_by TEXT NOT NULL, revoked_at INTEGER NOT NULL
+);`,
 }
 
 // Open opens or creates the database.
