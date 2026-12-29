@@ -734,6 +734,36 @@ func encode(e tunnel.Endpoints) string {
 
 func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	now := time.Now()
+	p := f.plan(m, now)
+	d, add := p.d, p.add
+	priority := 0
+	if d.interactiveCount > 0 || d.wanted || len(d.leases) > 0 {
+		priority = 10
+	}
+	for _, name := range add {
+		if err := f.submit(ctx, m, m.Deployment(name), p.avoid, priority); err != nil {
+			f.met.PoolErrors.WithLabelValues("submit").Inc()
+			f.log.Error("cannot submit worker", "model", m.Name, "deployment", name, "err", err)
+			break
+		}
+	}
+	if len(add) == 0 {
+		f.shrink(m, d, p.capacity, p.ready, p.deps, now)
+	}
+}
+
+// planned is what the scaler makes of a model's load.
+type planned struct {
+	d        demand
+	capacity float64
+	ready    []sched.WorkerStat
+	deps     []supply
+	// add lists the deployments to submit a worker to.
+	add   []string
+	avoid []string
+}
+
+func (f *Fleet) plan(m *config.Model, now time.Time) planned {
 	st := f.sched.Stats(m.Name)
 	d := demand{
 		interactiveRate: st.Rate[sched.Interactive], batchRate: st.Rate[sched.Batch],
@@ -766,21 +796,14 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	add := grow(f.cfg.Scaling, m.MinWorkers, m.MaxWorkers, d, deps)
 	avoid := f.avoid(now)
 	f.mu.Unlock()
+	return planned{d: d, capacity: capacity, ready: ready, deps: deps, add: add, avoid: avoid}
+}
 
-	priority := 0
-	if d.interactiveCount > 0 || d.wanted || len(d.leases) > 0 {
-		priority = 10
-	}
-	for _, name := range add {
-		if err := f.submit(ctx, m, m.Deployment(name), avoid, priority); err != nil {
-			f.met.PoolErrors.WithLabelValues("submit").Inc()
-			f.log.Error("cannot submit worker", "model", m.Name, "deployment", name, "err", err)
-			break
-		}
-	}
-	if len(add) == 0 {
-		f.shrink(m, d, capacity, ready, deps, now)
-	}
+// WillStart reports whether the scaler is about to submit a worker for the
+// model.
+func (f *Fleet) WillStart(model string) bool {
+	m := f.cfg.Model(model)
+	return m != nil && len(f.plan(m, time.Now()).add) > 0
 }
 
 func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deployment, avoid []string, priority int) error {

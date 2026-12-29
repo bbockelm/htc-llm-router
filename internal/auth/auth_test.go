@@ -225,6 +225,16 @@ func TestIdentify(t *testing.T) {
 		}
 	}
 
+	// The scheme is case-insensitive; others are not bearer tokens.
+	for scheme, ok := range map[string]bool{"Bearer": true, "bearer": true, "BEARER": true, "Basic": false} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
+		r.Header.Set("Authorization", scheme+" "+user)
+		c, err := (&Authenticator{Tokens: tk, Require: true}).Identify(r)
+		if got := err == nil && c.User == "alice"; got != ok {
+			t.Errorf("scheme %s: %+v %v", scheme, c, err)
+		}
+	}
+
 	// The X-Api-Key header works too, and the caller carries the scopes.
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 	r.Header.Set("X-Api-Key", gw)

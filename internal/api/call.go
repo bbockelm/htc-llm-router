@@ -94,7 +94,7 @@ func newCall(s *Server, api string, caller auth.Caller, class sched.Class, m *co
 	for _, p := range parts {
 		c.bytes += len(p)
 	}
-	r := &sched.Request{ID: rand.Text(), User: user, Gateway: caller.Gateway, Model: m.Name, Class: class}
+	r := &sched.Request{ID: rand.Text(), User: user, Gateway: caller.Gateway, Vouched: caller.Kind != auth.Anonymous, Model: m.Name, Class: class}
 	r.PromptTokens = min(s.Book.EstimateTokens(m.Name, c.bytes), m.ContextLength)
 	if api != config.APIEmbeddings {
 		r.Prefix = kvhash.Chain(cacheSalt(m, user), parts...)

@@ -157,7 +157,7 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 
 	tokens := auth.NewTokens(st)
 	srv := &api.Server{Config: cfg, Sched: sc, Book: book, Members: fl.Members, Metrics: met, Log: log,
-		Auth: auth.New(cfg.API, tokens, keys), Warm: fl.Warm, Leases: fl.Leases, Started: time.Now()}
+		Auth: auth.New(cfg.API, tokens, keys), Warm: fl.Warm, Leases: fl.Leases, WillStart: fl.WillStart, Started: time.Now()}
 	admin := http.NewServeMux()
 	admin.Handle("GET /metrics", promhttp.HandlerFor(met.Registry, promhttp.HandlerOpts{}))
 	admin.HandleFunc("GET /status", srv.Status)

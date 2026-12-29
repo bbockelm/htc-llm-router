@@ -75,9 +75,14 @@ func (s *Server) warm(w http.ResponseWriter, r *http.Request, id string) {
 		}
 	}
 	now := time.Now()
-	l := s.Warm(fleet.WarmLease{Model: m.Name, User: caller.User, Gateway: caller.Gateway, Token: caller.Token, Until: now.Add(d)})
+	l := s.Warm(fleet.WarmLease{Model: m.Name, User: caller.User, Gateway: caller.Gateway, Vouched: true, Token: caller.Token, Until: now.Add(d)})
 	resp := warmResponse{Object: "model.warm_lease", Model: m.Name, User: caller.User, Gateway: caller.Gateway,
 		Since: l.Since, ExpiresAt: l.Until, Availability: s.availability(m, s.Members())}
+	// The scaler runs apart from this request; a worker it is about to submit
+	// is already on its way.
+	if resp.Availability.State == "cold" && !l.Until.IsZero() && s.WillStart != nil && s.WillStart(m.Name) {
+		resp.Availability.State = "starting"
+	}
 	if !l.Until.IsZero() {
 		resp.Seconds = int64(math.Ceil(l.Until.Sub(now).Seconds()))
 	}

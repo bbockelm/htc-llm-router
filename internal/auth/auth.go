@@ -131,7 +131,7 @@ func (a *Authenticator) Open() bool { return len(a.Keys) == 0 && !a.Require }
 // anonymous, since front ends send placeholder keys.
 func (a *Authenticator) Identify(r *http.Request) (Caller, error) {
 	secret := r.Header.Get("X-Api-Key")
-	if b, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+	if scheme, b, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
 		secret = strings.TrimSpace(b)
 	}
 	var c Caller

@@ -80,6 +80,9 @@ type Request struct {
 	User string
 	// Gateway names the front end that vouched for User, if any.
 	Gateway string
+	// Vouched says a token or key vouched for User; an anonymous caller
+	// names itself.
+	Vouched bool
 	Model   string
 	Class   Class
 	// Prefix is the prompt's kvhash chain.

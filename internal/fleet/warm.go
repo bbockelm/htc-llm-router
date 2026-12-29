@@ -12,6 +12,9 @@ type WarmLease struct {
 	Model   string `json:"model"`
 	User    string `json:"user"`
 	Gateway string `json:"gateway,omitempty"`
+	// Vouched says a token or key vouched for User. Anonymous callers cannot
+	// warm, so it is always true; it is here to match requests.
+	Vouched bool `json:"vouched"`
 	// Token is the ID of the API token that last asked.
 	Token string    `json:"token,omitempty"`
 	Since time.Time `json:"since"`

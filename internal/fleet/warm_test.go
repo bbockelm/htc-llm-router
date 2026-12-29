@@ -35,13 +35,22 @@ func TestWarmLeaseStartsAWorker(t *testing.T) {
 		t.Fatalf("an ended lease: submitted %v, leases %v", p.submitted, f.Leases())
 	}
 
+	if f.WillStart("m") {
+		t.Error("will start a worker with nothing to do")
+	}
 	l := f.Warm(WarmLease{Model: "m", User: "alice", Gateway: "gw", Token: "t1", Until: time.Now().Add(time.Minute)})
 	if l.Since.IsZero() || len(f.Leases()) != 1 {
 		t.Fatalf("lease %+v, leases %v", l, f.Leases())
 	}
+	if !f.WillStart("m") {
+		t.Error("a lease on an idle model: will not start a worker")
+	}
 	f.scale(t.Context(), f.cfg.Model("m"))
 	if len(p.submitted) != 1 {
 		t.Fatalf("submitted %v for a lease, want one worker", p.submitted)
+	}
+	if f.WillStart("m") {
+		t.Error("will start another worker with one on its way")
 	}
 	// One is enough, however many hold leases.
 	f.Warm(WarmLease{Model: "m", User: "bob", Until: time.Now().Add(time.Minute)})

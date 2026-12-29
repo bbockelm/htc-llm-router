@@ -46,7 +46,7 @@ func TestTokenWarmsAModel(t *testing.T) {
 	}
 
 	code, body = e.send("http://"+e.API+"/v1/models/gpt-test/warm", created.Secret, map[string]any{"seconds": 300})
-	if code != 200 || !strings.Contains(body, `"user": "alice"`) {
+	if code != 200 || !strings.Contains(body, `"user": "alice"`) || !strings.Contains(body, `"state": "starting"`) {
 		t.Fatalf("warm: %d %s", code, body)
 	}
 	e.waitWorkers(1)

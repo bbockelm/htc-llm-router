@@ -45,6 +45,9 @@ func newTokenEnv(t *testing.T) *tokenEnv {
 	e.s.Warm = func(l fleet.WarmLease) fleet.WarmLease {
 		e.mu.Lock()
 		defer e.mu.Unlock()
+		if !l.Until.After(time.Now()) {
+			return fleet.WarmLease{}
+		}
 		l.Since = time.Now()
 		e.leases = append(e.leases, l)
 		return l
@@ -195,7 +198,7 @@ func TestWarm(t *testing.T) {
 		t.Errorf("response %+v, want bob's lease of the most, 600 s", v)
 	}
 	ls := e.s.Leases()
-	if len(ls) != 1 || ls[0].User != "bob" || ls[0].Gateway != "litellm" || ls[0].Token != tok["id"] || ls[0].Model != "big" {
+	if len(ls) != 1 || ls[0].User != "bob" || ls[0].Gateway != "litellm" || ls[0].Token != tok["id"] || ls[0].Model != "big" || !ls[0].Vouched {
 		t.Errorf("leases %+v", ls)
 	}
 	if w := e.do(e.admin, http.MethodGet, "/admin/leases", nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"bob"`) {
@@ -240,7 +243,31 @@ func TestRequestCarriesGateway(t *testing.T) {
 		t.Fatal(err)
 	}
 	call := newCall(e.s, config.APIChat, c, sched.Interactive, e.s.Config.Model("big"), body{})
-	if call.req.User != "erin" || call.req.Gateway != "litellm-chtc" {
-		t.Errorf("request user %q gateway %q", call.req.User, call.req.Gateway)
+	if call.req.User != "erin" || call.req.Gateway != "litellm-chtc" || !call.req.Vouched {
+		t.Errorf("request user %q gateway %q vouched %v", call.req.User, call.req.Gateway, call.req.Vouched)
+	}
+	// An anonymous caller names itself.
+	anon := newCall(e.s, config.APIChat, auth.Caller{Kind: auth.Anonymous, User: "erin"}, sched.Interactive, e.s.Config.Model("big"), body{})
+	if anon.req.User != "erin" || anon.req.Vouched {
+		t.Errorf("anonymous request user %q vouched %v", anon.req.User, anon.req.Vouched)
+	}
+}
+
+// TestWarmSaysStarting: a lease that will make the scaler submit a worker
+// answers starting, not cold, though the scaler has not run yet.
+func TestWarmSaysStarting(t *testing.T) {
+	e := newTokenEnv(t)
+	secret, _ := e.create(map[string]any{"kind": "user", "user": "alice", "warm": []string{"*"}})
+	for _, x := range []struct {
+		willStart bool
+		seconds   float64
+		want      string
+	}{{true, 60, "starting"}, {false, 60, "cold"}, {true, 0, "cold"}} {
+		e.s.WillStart = func(string) bool { return x.willStart }
+		w := e.do(e.api, http.MethodPost, "/v1/models/big/warm", map[string]any{"seconds": x.seconds}, "Authorization", "Bearer "+secret)
+		var v warmResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || v.Availability.State != x.want {
+			t.Errorf("will start %v, %v s: %d %s, want %s", x.willStart, x.seconds, w.Code, w.Body, x.want)
+		}
 	}
 }

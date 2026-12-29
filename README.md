@@ -95,9 +95,12 @@ The admin API, on the admin listener:
 | `DELETE /admin/tokens/{id}` | Revoke a token |
 | `GET /admin/leases` | The warm leases in force |
 
-The listener trusts whoever reaches it. Behind oauth2-proxy, the
-`X-Forwarded-Email` or `X-Forwarded-User` header is recorded as who created or
-revoked a token. Requests from another site's pages are refused.
+The router does not authenticate these endpoints: whoever reaches the admin
+listener can create tokens. Keep the listener private, and route `/admin/`
+through an authenticating proxy that admits only token administrators,
+separately from `/ui/` if the stats page has a wider audience. Behind
+oauth2-proxy, the `X-Forwarded-Email` or `X-Forwarded-User` header is recorded as
+who created or revoked a token. Requests from another site's pages are refused.
 
 ```sh
 curl -s -X POST -H 'Content-Type: application/json' http://127.0.0.1:9090/admin/tokens \
@@ -117,7 +120,8 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/
 While the lease lasts, the router plans for the model as if a request were
 waiting: at least one worker starts, or stays, chosen as for a request. The
 answer has the lease's end (`expires_at`), the `seconds` left, and the model's
-`availability`, as in `GET /v1/models/{id}`. Calling again renews the lease;
+`availability`, as in `GET /v1/models/{id}`; its `state` is `starting` when
+the lease is about to start a worker. Calling again renews the lease;
 `{"seconds": 0}` ends it. Without `seconds`, and above `LLM_ROUTER_WARM_MAX`,
 the lease is `LLM_ROUTER_WARM_MAX` long. There is one lease per model, user and
 gateway; a gateway token warms for the user its headers name. A lease costs the

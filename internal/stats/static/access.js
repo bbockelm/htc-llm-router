@@ -9,16 +9,48 @@ window.access = (function () {
 		return v.split(/[\s,]+/).filter((x) => x);
 	}
 
+	// Unavailable means the admin API cannot be used from this page: the
+	// proxy in front may keep it for fewer people than the stats page.
+	class Unavailable extends Error {}
+
 	async function call(method, path, body) {
-		const opts = { method: method, cache: "no-store", headers: {} };
+		// A proxy that wants a sign-in redirects; do not follow it.
+		const opts = { method: method, cache: "no-store", headers: {}, redirect: "manual" };
 		if (body !== undefined) {
 			opts.headers["Content-Type"] = "application/json";
 			opts.body = JSON.stringify(body);
 		}
-		const r = await fetch("../admin/" + path, opts);
+		let r;
+		try {
+			r = await fetch("../admin/" + path, opts);
+		} catch (e) {
+			throw new Unavailable("The admin API cannot be reached from this page.");
+		}
+		if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400)) {
+			throw new Unavailable("The admin API asks for a separate sign-in. Open it directly, then reload this page.");
+		}
+		if (r.status === 401 || r.status === 403) {
+			throw new Unavailable("You may not manage API tokens: the admin API answered " + r.status + ". Token administrators only.");
+		}
+		if (r.status === 404 || r.status === 502 || r.status === 503 || r.status === 504) {
+			throw new Unavailable("The admin API is not available here (" + r.status + ").");
+		}
+		const json = (r.headers.get("Content-Type") || "").startsWith("application/json");
+		if (!json) throw new Unavailable("The admin API answered with a page instead of data (" + r.status + "); a proxy may be in the way.");
 		const d = await r.json().catch(() => ({}));
 		if (!r.ok) throw new Error(d.error || r.statusText);
 		return d;
+	}
+
+	function available(msg) {
+		$("access-unavailable").textContent = msg || "";
+		$("access-unavailable").hidden = !msg;
+		$("access-content").hidden = !!msg;
+	}
+
+	function failed(what, e) {
+		if (e instanceof Unavailable) available(e.message);
+		else $("access-error").textContent = what + ": " + e.message;
 	}
 
 	function revokeButton(t) {
@@ -33,7 +65,7 @@ window.access = (function () {
 				await call("DELETE", "tokens/" + encodeURIComponent(t.id));
 				load();
 			} catch (e) {
-				$("access-error").textContent = "Cannot revoke: " + e.message;
+				failed("Cannot revoke", e);
 			}
 		});
 		return b;
@@ -86,7 +118,7 @@ window.access = (function () {
 				$("token-note").value = "";
 				load();
 			} catch (err) {
-				$("access-error").textContent = "Cannot create: " + err.message;
+				failed("Cannot create", err);
 			}
 		});
 	}
@@ -100,11 +132,12 @@ window.access = (function () {
 		if (!tokens) setup();
 		try {
 			const [t, l] = await Promise.all([call("GET", "tokens"), call("GET", "leases")]);
+			available("");
 			renderTokens(t.tokens);
 			leases.render(l.leases);
 			$("access-error").textContent = "";
 		} catch (e) {
-			$("access-error").textContent = "Cannot load: " + e.message;
+			failed("Cannot load", e);
 		}
 	}
 

@@ -37,9 +37,11 @@ type Server struct {
 	// keys or tokens.
 	Auth *auth.Authenticator
 	// Warm and Leases start and list warm leases; nil refuses them.
-	Warm    func(fleet.WarmLease) fleet.WarmLease
-	Leases  func() []fleet.WarmLease
-	Started time.Time
+	// WillStart reports whether a worker of a model is about to be submitted.
+	Warm      func(fleet.WarmLease) fleet.WarmLease
+	Leases    func() []fleet.WarmLease
+	WillStart func(model string) bool
+	Started   time.Time
 }
 
 func (s *Server) authenticator() *auth.Authenticator {

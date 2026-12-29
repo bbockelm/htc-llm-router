@@ -92,6 +92,8 @@
 	<section class="panel" id="access" role="tabpanel" aria-labelledby="tab-access" hidden>
 		<h2>API tokens</h2>
 		<p class="note">A user token is one user's. A gateway token is for a front end such as LiteLLM, which names the user in its headers.</p>
+		<div id="access-unavailable" class="unavailable" role="status" hidden></div>
+		<div id="access-content">
 		<form id="token-form" class="token-form">
 			<label>Kind
 				<select id="token-kind">
@@ -120,6 +122,7 @@
 		<p class="note">Callers keeping a model running. Each lease keeps at least one worker until it ends.</p>
 		<div class="filters"><input type="search" id="leases-filter" placeholder="Filter leases" aria-label="Filter leases"></div>
 		<div id="leases-table"></div>
+		</div>
 	</section>
 </main>
 </body>

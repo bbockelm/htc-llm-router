@@ -56,7 +56,8 @@ requests. Only GPU time counts toward fair share.
 **Access**: the API tokens, active ones by default, with who created each and
 when it was last used; a form to create one, whose secret is shown once; a button
 to revoke one; and the warm leases in force, with who holds each and when it
-ends. See [API tokens](../README.md#api-tokens).
+ends. See [API tokens](../README.md#api-tokens). Where a proxy keeps `/admin/`
+from the viewer, or asks for a separate sign-in, the tab says so instead.
 
 ## Data
 
