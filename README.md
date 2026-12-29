@@ -57,13 +57,78 @@ The stats page is at <http://localhost:9090/>; see [docs/stats-page.md](docs/sta
    `htc_llm:user_fair_share:ratio6h` (what each user got over a fair share). The
    series are described in the [design](docs/design_notes/0001-router-design.md#10-how-busy-how-fair).
 
-Set `LLM_ROUTER_API_KEY_FILE`. Without it, anyone who can connect can use any user name.
+Create [API tokens](#api-tokens) and set `LLM_ROUTER_REQUIRE_TOKEN = true`, or
+set `LLM_ROUTER_API_KEY_FILE`. Without either, anyone who can connect can use
+any user name.
+
+### API tokens
+
+An administrator creates tokens on the admin listener
+(`LLM_ROUTER_METRICS_LISTEN`), from the Access tab of the
+[stats page](docs/stats-page.md) or with its API. The router keeps only a hash;
+the secret, which starts with `htcllm_`, is shown once. A token is either
+
+- a **user token**, bound to one user. Its requests are that user's. A user
+  header naming anyone else is refused with 403; `LLM_ROUTER_DEFAULT_USER` does
+  not apply.
+- a **gateway token**, for a front end such as LiteLLM, with a name such as
+  `litellm-chtc`. Its requests name their user in `LLM_ROUTER_USER_HEADERS`, and
+  the gateway's name goes with each request to the scheduler and the log.
+
+A token may be limited to some models (`models`, default `*`) and allowed to
+warm some (`warm`, default none). It may expire, and can be revoked at once. A
+revoked, expired or unknown `htcllm_` token gets 401; a model outside its scope
+gets 403.
+
+Keys in `LLM_ROUTER_API_KEY_FILE` still work, as a gateway named `key-file` that
+may use every model and warm none. With no key file and without
+`LLM_ROUTER_REQUIRE_TOKEN`, requests without a token are let in as before, and a
+key that is neither a token nor in the key file, such as a front end's
+placeholder, is ignored.
+
+The admin API, on the admin listener:
+
+| | |
+|---|---|
+| `GET /admin/tokens` | Every token, without secrets, with its `state`: `active`, `expired` or `revoked` |
+| `POST /admin/tokens` | Create one from a JSON object: `kind` (`user` or `gateway`), `user` or `gateway`, and optionally `models`, `warm`, `note`, and `expires_in` (seconds) or `expires_at` (RFC 3339). Answers 201 with `secret` and `token` |
+| `DELETE /admin/tokens/{id}` | Revoke a token |
+| `GET /admin/leases` | The warm leases in force |
+
+The listener trusts whoever reaches it. Behind oauth2-proxy, the
+`X-Forwarded-Email` or `X-Forwarded-User` header is recorded as who created or
+revoked a token. Requests from another site's pages are refused.
+
+```sh
+curl -s -X POST -H 'Content-Type: application/json' http://127.0.0.1:9090/admin/tokens \
+  -d '{"kind": "gateway", "gateway": "litellm", "warm": ["*"]}'
+```
+
+### Keeping a model warm
+
+A job that will want a large model can ask for it to be started first, and
+kept, with a token allowed to warm it:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  https://router.example.org/v1/models/qwen3-30b/warm -d '{"seconds": 1800}'
+```
+
+While the lease lasts, the router plans for the model as if a request were
+waiting: at least one worker starts, or stays, chosen as for a request. The
+answer has the lease's end (`expires_at`), the `seconds` left, and the model's
+`availability`, as in `GET /v1/models/{id}`. Calling again renews the lease;
+`{"seconds": 0}` ends it. Without `seconds`, and above `LLM_ROUTER_WARM_MAX`,
+the lease is `LLM_ROUTER_WARM_MAX` long. There is one lease per model, user and
+gateway; a gateway token warms for the user its headers name. A lease costs the
+user no fair share; requests do, as always. A restart forgets leases.
 
 ### Headers
 
 | | |
 |---|---|
-| `X-HTC-User` (`LLM_ROUTER_USER_HEADERS`) | The user to account to. Required unless `LLM_ROUTER_DEFAULT_USER` is set. A header naming two users is refused. |
+| `Authorization: Bearer` or `X-Api-Key` | An [API token](#api-tokens) or a key from `LLM_ROUTER_API_KEY_FILE`. |
+| `X-HTC-User` (`LLM_ROUTER_USER_HEADERS`) | The user to account to. Required unless `LLM_ROUTER_DEFAULT_USER` is set or the token is a user token. A header naming two users is refused. |
 | `X-HTC-Priority` (`LLM_ROUTER_PRIORITY_HEADER`) | `interactive` or `batch`. Of several values, the least urgent. |
 
 Behind LiteLLM, see [examples/litellm.yaml](examples/litellm.yaml).

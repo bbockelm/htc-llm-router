@@ -18,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/bbockelm/htc-llm-router/internal/api"
+	"github.com/bbockelm/htc-llm-router/internal/auth"
 	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/fairshare"
 	"github.com/bbockelm/htc-llm-router/internal/fleet"
@@ -74,10 +75,10 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 
 	var keys []string
 	if cfg.API.KeyFile != "" {
-		if keys, err = api.LoadKeys(cfg.API.KeyFile); err != nil {
+		if keys, err = auth.LoadKeys(cfg.API.KeyFile); err != nil {
 			return nil, err
 		}
-	} else {
+	} else if !cfg.API.RequireToken {
 		log.Warn("api.key_file is not set: anyone who can connect can use any user name")
 	}
 	token := ""
@@ -154,10 +155,13 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 	fl.SetScheduler(sc, ts.Pin())
 	met.Registry.MustRegister(&fleet.Collector{Fleet: fl, Sched: sc, Book: book, Models: cfg.Models, Users: *cfg.API.UserMetrics})
 
-	srv := &api.Server{Config: cfg, Sched: sc, Book: book, Members: fl.Members, Metrics: met, Log: log, Keys: keys, Started: time.Now()}
+	tokens := auth.NewTokens(st)
+	srv := &api.Server{Config: cfg, Sched: sc, Book: book, Members: fl.Members, Metrics: met, Log: log,
+		Auth: auth.New(cfg.API, tokens, keys), Warm: fl.Warm, Leases: fl.Leases, Started: time.Now()}
 	admin := http.NewServeMux()
 	admin.Handle("GET /metrics", promhttp.HandlerFor(met.Registry, promhttp.HandlerOpts{}))
 	admin.HandleFunc("GET /status", srv.Status)
+	srv.RegisterAdmin(admin)
 	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook,
 		Metrics: met, Store: st, Log: log, Started: srv.Started}
 	ui.Register(admin)
@@ -222,7 +226,7 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 	}
 
 	save := func(ctx context.Context) {
-		if err := errors.Join(st.SaveProfiles(ctx, book.TakeDirty()), st.SaveUsage(ctx, ledgers.Snapshot(time.Now()))); err != nil {
+		if err := errors.Join(st.SaveProfiles(ctx, book.TakeDirty()), st.SaveUsage(ctx, ledgers.Snapshot(time.Now())), tokens.Save(ctx)); err != nil {
 			log.Error("cannot save state", "err", err)
 		}
 	}

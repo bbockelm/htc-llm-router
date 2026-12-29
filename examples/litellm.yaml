@@ -1,5 +1,6 @@
 # LiteLLM in front of the router. The same model is offered twice, once per
 # priority; keys and teams in LiteLLM decide who may use which.
+# HTC_LLM_ROUTER_KEY is a gateway token from the router's admin listener.
 model_list:
   - model_name: qwen3-30b
     litellm_params:

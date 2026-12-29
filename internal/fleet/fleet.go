@@ -60,6 +60,9 @@ type Fleet struct {
 	fbMu     sync.Mutex
 	fellBack map[string]time.Time
 
+	leaseMu sync.Mutex
+	leases  map[leaseKey]WarmLease
+
 	// fixed are the deployments at fixed addresses, each one worker.
 	fixed   []*fixedDep
 	started time.Time
@@ -113,7 +116,7 @@ func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, 
 		kick: make(chan struct{}, 1), quarantined: make(chan string, 64),
 		workers: map[string]*member{}, deps: map[string]*depState{},
 		surplus: map[string]time.Time{}, strikes: map[string][]time.Time{},
-		fellBack: map[string]time.Time{}, started: time.Now(),
+		fellBack: map[string]time.Time{}, leases: map[leaseKey]WarmLease{}, started: time.Now(),
 	}
 	for _, m := range cfg.Models {
 		for _, d := range m.Deployments {
@@ -741,6 +744,7 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	d.fellBack = f.fellBack[m.Name]
 	f.fbMu.Unlock()
 	d.wanted = !d.fellBack.IsZero() && now.Sub(d.fellBack) < f.cfg.Scaling.IdleTimeout.D()
+	d.leases = f.leasesOn(m.Name, now)
 	capacity := 0.0
 	var ready []sched.WorkerStat
 	for _, w := range st.Workers {
@@ -764,7 +768,7 @@ func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	f.mu.Unlock()
 
 	priority := 0
-	if d.interactiveCount > 0 || d.wanted {
+	if d.interactiveCount > 0 || d.wanted || len(d.leases) > 0 {
 		priority = 10
 	}
 	for _, name := range add {
@@ -853,7 +857,7 @@ func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sche
 	// to do, then the least reliable one, then the slowest one. A worker goes
 	// only if the load fits without it.
 	var victim *member
-	if total > m.MinWorkers {
+	if total > max(m.MinWorkers, min(len(d.leases), 1)) {
 		if surplus(f.cfg.Scaling, d, capacity, 0) && (len(ready) > 0 || d.interactiveCount+d.batchCount == 0) {
 			for _, w := range f.workers {
 				if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle &&

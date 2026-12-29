@@ -6,6 +6,7 @@
 <title>LLM router</title>
 <link rel="stylesheet" href="style.css">
 <script src="common.js" defer></script>
+<script src="access.js" defer></script>
 <script src="app.js" defer></script>
 </head>
 <body>
@@ -27,6 +28,7 @@
 		<button role="tab" id="tab-models" aria-controls="models" aria-selected="true">Models</button>
 		<button role="tab" id="tab-workers" aria-controls="workers" aria-selected="false">Workers</button>
 		<button role="tab" id="tab-usage" aria-controls="usage" aria-selected="false">Usage</button>
+		<button role="tab" id="tab-access" aria-controls="access" aria-selected="false">Access</button>
 	</nav>
 </header>
 <main id="main">
@@ -86,6 +88,38 @@
 				<li>Received vs fair share: GPU time received since the router started, compared with an equal split by weight among the users with requests at each moment. 100% is a fair share.</li>
 			</ul>
 		</details>
+	</section>
+	<section class="panel" id="access" role="tabpanel" aria-labelledby="tab-access" hidden>
+		<h2>API tokens</h2>
+		<p class="note">A user token is one user's. A gateway token is for a front end such as LiteLLM, which names the user in its headers.</p>
+		<form id="token-form" class="token-form">
+			<label>Kind
+				<select id="token-kind">
+					<option value="user">User</option>
+					<option value="gateway">Gateway</option>
+				</select>
+			</label>
+			<label><span id="token-name-label">User</span> <input type="text" id="token-name" required maxlength="256" autocomplete="off"></label>
+			<label>Models <input type="text" id="token-models" value="*" title="Model names separated by spaces or commas; * for every model"></label>
+			<label>May warm <input type="text" id="token-warm" placeholder="none" title="Model names separated by spaces or commas; * for every model"></label>
+			<label>Expires in days <input type="number" id="token-days" min="0" step="any" placeholder="never"></label>
+			<label>Note <input type="text" id="token-note" maxlength="256" autocomplete="off"></label>
+			<button type="submit">Create token</button>
+		</form>
+		<div id="token-secret" class="secret" hidden>
+			<p>Copy the token now. It is not shown again.</p>
+			<code id="token-secret-value"></code>
+		</div>
+		<span id="access-error" class="error" role="alert"></span>
+		<div class="filters">
+			<input type="search" id="tokens-filter" placeholder="Filter tokens" aria-label="Filter tokens">
+			<label>State <select id="tokens-state"><option value="">All</option><option value="active" selected>Active</option><option value="expired">Expired</option><option value="revoked">Revoked</option></select></label>
+		</div>
+		<div id="tokens-table"></div>
+		<h2>Warm leases</h2>
+		<p class="note">Callers keeping a model running. Each lease keeps at least one worker until it ends.</p>
+		<div class="filters"><input type="search" id="leases-filter" placeholder="Filter leases" aria-label="Filter leases"></div>
+		<div id="leases-table"></div>
 	</section>
 </main>
 </body>

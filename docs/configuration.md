@@ -32,9 +32,11 @@ Types:
 | `LLM_ROUTER_API_URL` | `http://<host>:<port>/v1` from `API_LISTEN`, with `FULL_HOSTNAME` for a wildcard address | Where clients reach the API, for the collector ad |
 | `LLM_ROUTER_METRICS_LISTEN` | `127.0.0.1:9090` | `/metrics`, `/status`, the [stats page](stats-page.md) and the [public status page](public-status.md). Keep it private, apart from `/public/`: the stats page names users |
 | `LLM_ROUTER_API_TLS_CERT`, `_API_TLS_KEY` | | path. Serve the client API over TLS |
-| `LLM_ROUTER_API_KEY_FILE` | | path. Bearer keys the front end presents, one per line. Without it anyone who can connect can use any user name |
-| `LLM_ROUTER_USER_HEADERS` | `X-HTC-User` | list. Headers naming the user, tried in order. A header naming two users is refused |
-| `LLM_ROUTER_DEFAULT_USER` | | User for requests without one |
+| `LLM_ROUTER_API_KEY_FILE` | | path. Bearer keys the front end presents, one per line. A request with one is a gateway's, named `key-file`, and names its user in the user headers. With it, requests need a key or an [API token](../README.md#api-tokens) |
+| `LLM_ROUTER_REQUIRE_TOKEN` | false | Refuse requests without an API token or a key from `API_KEY_FILE`. Without this or `API_KEY_FILE`, anyone who can connect can use any user name |
+| `LLM_ROUTER_USER_HEADERS` | `X-HTC-User` | list. Headers naming the user, tried in order. A header naming two users is refused. A user token's request may only name the token's user |
+| `LLM_ROUTER_DEFAULT_USER` | | User for requests without one, except those with a user token |
+| `LLM_ROUTER_WARM_MAX` | 3600 | seconds. Longest [warm lease](../README.md#keeping-a-model-warm) |
 | `LLM_ROUTER_PRIORITY_HEADER` | `X-HTC-Priority` | Header with `interactive` or `batch`. Of several values, the least urgent wins |
 | `LLM_ROUTER_DEFAULT_PRIORITY` | `interactive` | |
 | `LLM_ROUTER_MAX_BODY_BYTES` | 67108864 | number |

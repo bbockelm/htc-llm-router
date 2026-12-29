@@ -3,8 +3,8 @@
 The admin listener (`LLM_ROUTER_METRICS_LISTEN`, default `127.0.0.1:9090`)
 serves a page with the router's performance and usage at `/ui/`; `/` redirects
 there. The page names users by the identity the front end sends, usually an
-email address. It has no login: keep the admin listener private and reach it
-through a tunnel. A page with no user data, for anyone, is at `/public/`; see
+email address. It has no login, and whoever reaches it can create API tokens:
+keep the admin listener private and reach it through a tunnel. A page with no user data, for anyone, is at `/public/`; see
 [public-status.md](public-status.md).
 
 ## Opening it
@@ -52,6 +52,11 @@ model's GPU time; prompt, cached prompt and output tokens in the time range;
 weight; recent use, the decayed average that orders users; GPU time received
 since the router started compared with a fair share; running and waiting
 requests. Only GPU time counts toward fair share.
+
+**Access**: the API tokens, active ones by default, with who created each and
+when it was last used; a form to create one, whose secret is shown once; a button
+to revoke one; and the warm leases in force, with who holds each and when it
+ends. See [API tokens](../README.md#api-tokens).
 
 ## Data
 

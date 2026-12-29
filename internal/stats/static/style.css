@@ -45,7 +45,7 @@ p.note { color: var(--text-2); margin: 4px 0 8px; max-width: 80ch; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0; }
 .filters label { color: var(--text-2); display: flex; gap: 6px; align-items: center; }
-select, input[type=search] {
+select, input[type=search], input[type=text], input[type=number], button.action, .token-form button {
 	font: inherit; color: var(--text); background: var(--surface);
 	border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
 }
@@ -132,3 +132,11 @@ details.numbers { margin-top: 8px; }
 details.numbers summary { cursor: pointer; color: var(--text-2); }
 details.numbers .table-wrap { max-height: 300px; overflow-y: auto; margin-top: 6px; }
 .meter .fill-sample { width: 40%; }
+
+.token-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 8px 0; }
+.token-form label { color: var(--text-2); display: flex; flex-direction: column; gap: 2px; }
+.token-form input[type=number] { width: 8em; }
+button.action, .token-form button { cursor: pointer; }
+.secret { background: var(--surface); border: 1px solid var(--series); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+.secret p { margin: 0 0 4px; }
+.secret code { user-select: all; word-break: break-all; }

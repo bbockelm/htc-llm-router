@@ -297,12 +297,13 @@
 	}
 
 	function selectTab(name, fromHash) {
-		if (!["models", "workers", "usage"].includes(name)) name = "models";
+		if (!["models", "workers", "usage", "access"].includes(name)) name = "models";
 		state.tab = name;
 		document.querySelectorAll("nav button").forEach((b) => b.setAttribute("aria-selected", String(b.getAttribute("aria-controls") === name)));
 		document.querySelectorAll(".panel").forEach((p) => { p.hidden = p.id !== name; });
 		if (!fromHash) history.replaceState(null, "", "#" + name);
 		if (name === "models" && state.data) renderCharts(state.data);
+		if (name === "access") window.access.load();
 	}
 
 	function renderWorkers() {
