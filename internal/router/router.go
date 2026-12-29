@@ -118,7 +118,7 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 		brokers = cfg.Workers.CCB.Brokers
 	)
 	if cfg.Pool == "htcondor" || len(brokers) > 0 {
-		hc = pool.NewHTCondor(cfg.Instance, cfg.HTCondor, cfg.HTC())
+		hc = pool.NewHTCondor(cfg.Instance, cfg.HTCondor, cfg.HTC(), log)
 		p = hc
 	}
 	if cfg.Pool == "local" {
