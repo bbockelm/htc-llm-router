@@ -20,8 +20,9 @@ type demand struct {
 	startup                      time.Duration // for a new worker
 	// wanted says these callers asked for the model within the idle timeout
 	// with nothing left in its queue: a request of theirs went to another
-	// model.
-	wanted bool
+	// model, last at wantedAt.
+	wanted   bool
+	wantedAt time.Time
 	// leased says one of these callers holds a warm lease on the model,
 	// which keeps a worker they may use.
 	leased bool
@@ -108,16 +109,20 @@ func grow(c config.Scaling, minWorkers, maxWorkers int, ds []demand, deps []supp
 		return i
 	}
 
-	open := func(s supply) bool { return s.only == 0 }
-	if !slices.ContainsFunc(deps, func(s supply) bool { return !s.fixed && open(s) }) {
-		open = func(supply) bool { return true }
+	base := minimum(deps)
+	low := 0
+	for _, s := range deps {
+		if base(s) {
+			low += s.workers()
+		}
 	}
-	for total < minWorkers {
-		i := more(open)
+	for low < minWorkers {
+		i := more(base)
 		if i < 0 {
 			break
 		}
 		free[i] += deps[i].speed
+		low++
 	}
 
 	for j, d := range ds {
@@ -204,38 +209,67 @@ func take(free []float64, deps []supply, d demand, need float64) float64 {
 	return got
 }
 
-// surplus reports whether every demand would fit in free, the capacity in
-// service without the worker in question, given out as grow does.
-//
-// A demand with a warm lease keeps a worker in a job its callers may use.
-func surplus(c config.Scaling, ds []demand, deps []supply, free []float64) bool {
-	for _, d := range ds {
-		if d.leased && !serving(d, deps, free) {
-			return false
-		}
+// minimum reports whether a deployment's workers count toward MIN_WORKERS:
+// those of the open deployments with jobs, or of every deployment with jobs if
+// the model has no open one.
+func minimum(deps []supply) func(supply) bool {
+	open := func(s supply) bool { return !s.fixed && s.only == 0 }
+	if !slices.ContainsFunc(deps, open) {
+		return func(s supply) bool { return !s.fixed }
 	}
+	return open
+}
+
+// fits reports, for each demand, whether it fits in free, the capacity in
+// service, given out as grow does. The demands are in byChoice order.
+func fits(c config.Scaling, ds []demand, deps []supply, free []float64) []bool {
 	free = slices.Clone(free)
-	for _, d := range byChoice(ds, deps) {
+	out := make([]bool, len(ds))
+	for j, d := range ds {
 		rest := usable(d, deps, free)
 		if d.interactiveCount+d.batchCount+d.inflight > 0 && rest <= 0 {
-			return false
+			continue
 		}
 		// What is being worked on shows up as arrivals, batch included.
 		need := required(c, d, rest) + d.batchRate/c.TargetUtilization
-		if take(free, deps, d, need)+negligible < need {
+		out[j] = take(free, deps, d, need)+negligible >= need
+	}
+	return out
+}
+
+// spare reports whether a worker of deps[at] may go. before is the capacity
+// in service, and after the same without the worker. Every demand whose
+// callers may use the worker must fit in after, and no other demand that fits
+// in before may stop fitting; a demand whose callers may not use the worker,
+// and that does not fit anyway, has no say. A demand with a warm lease keeps
+// one worker, ready or not, in a job its callers may use. A worker of a
+// deployment not in deps, at < 0, may go if every demand fits.
+func spare(c config.Scaling, ds []demand, deps []supply, before, after []float64, at int) bool {
+	ds = byChoice(ds, deps)
+	now := fits(c, ds, deps, after)
+	if at < 0 {
+		return !slices.Contains(now, false)
+	}
+	was := fits(c, ds, deps, before)
+	for j, d := range ds {
+		mine := d.may(deps[at])
+		if !now[j] && (mine || was[j]) {
+			return false
+		}
+		if mine && d.leased && jobs(d, deps) <= 1 {
 			return false
 		}
 	}
 	return true
 }
 
-// serving reports whether a worker in a job the demand's callers may use is in
-// service.
-func serving(d demand, deps []supply, free []float64) bool {
-	for i, s := range deps {
-		if !s.fixed && d.may(s) && free[i] > 0 {
-			return true
+// jobs counts the workers, ready or not, in jobs the demand's callers may use.
+func jobs(d demand, deps []supply) int {
+	n := 0
+	for _, s := range deps {
+		if !s.fixed && d.may(s) {
+			n += s.ready + s.pending
 		}
 	}
-	return false
+	return n
 }

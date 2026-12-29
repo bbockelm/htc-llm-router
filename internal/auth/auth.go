@@ -72,9 +72,9 @@ func (c Caller) MayWarm(m *config.Model) bool {
 }
 
 // Vouched reports whether a token or key vouches for the caller's User, so
-// that it may match a deployment's allowed users. An anonymous caller names
-// itself.
-func (c Caller) Vouched() bool { return c.Kind != Anonymous }
+// that it may match a deployment's allowed users. An anonymous caller, or one
+// of any other kind, names itself.
+func (c Caller) Vouched() bool { return c.Kind == User || c.Kind == Gateway || c.Kind == KeyFile }
 
 // Access returns what the caller may use of m's restricted deployments:
 // those that allow its gateway, or its User if vouched for.

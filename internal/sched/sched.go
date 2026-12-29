@@ -512,7 +512,7 @@ func (s *Scheduler) fallBack(r *Request, now time.Time) {
 		from.touch(now)
 		from.dequeue(r)
 		to.touch(now)
-		fromAccess := r.access
+		fromAccess, closed := r.access, r.closed
 		r.fellBackFrom, r.Fallbacks = r.Model, nil
 		r.Model, r.Prefix, r.PromptTokens, r.ExpectedOutput = a.Model, a.Prefix, a.PromptTokens, a.ExpectedOutput
 		r.access, r.closed = access, false
@@ -520,7 +520,9 @@ func (s *Scheduler) fallBack(r *Request, now time.Time) {
 		to.arrive(r, now)
 		w, cached := s.place(r, open, now)
 		s.start(to, r, w, cached, now)
-		if s.events.FellBack != nil {
+		// Its callers cannot use the model they asked for, so they do not
+		// want it.
+		if s.events.FellBack != nil && !closed {
 			s.events.FellBack(r.fellBackFrom, r.Model, fromAccess)
 		}
 		return
@@ -655,27 +657,55 @@ func (s *Scheduler) start(q *queue, r *Request, w *Worker, cached int, now time.
 }
 
 // preempt pushes batch requests off when interactive ones have nowhere to go.
+// Each waiting interactive request frees at most one slot, on a worker it may
+// use: a request already being made room for counts, then the youngest batch
+// requests go. Of the waiting requests that may use a worker, the one that may
+// use the fewest is matched first.
 func (s *Scheduler) preempt(q *queue, now time.Time) {
-	want := 0
 	var heads []*Request
 	for _, rs := range q.waiting[Interactive] {
-		want += len(rs)
 		heads = append(heads, rs...)
 	}
-	if want == 0 {
+	if len(heads) == 0 {
 		return
 	}
-	var victims []*Lease
+	var ready []*Worker
 	for _, w := range q.workers {
-		if w.state != Ready {
-			continue
+		if w.state == Ready {
+			ready = append(ready, w)
 		}
-		usable := slices.ContainsFunc(heads, func(r *Request) bool { return r.mayUse(w) && !r.avoids(w, now) })
+	}
+	fits := func(r *Request, w *Worker) bool { return r.mayUse(w) && !r.avoids(w, now) }
+	choice := make(map[*Request]int, len(heads))
+	for _, r := range heads {
+		for _, w := range ready {
+			if fits(r, w) {
+				choice[r]++
+			}
+		}
+	}
+	matched := map[*Request]bool{}
+	// match takes the unmatched request that may use w and may use the fewest
+	// workers, and reports whether there was one.
+	match := func(w *Worker) bool {
+		var best *Request
+		for _, r := range heads {
+			if !matched[r] && fits(r, w) && (best == nil || choice[r] < choice[best]) {
+				best = r
+			}
+		}
+		if best != nil {
+			matched[best] = true
+		}
+		return best != nil
+	}
+	var victims []*Lease
+	for _, w := range ready {
 		for l := range w.inflight {
 			switch {
 			case l.preempting:
-				want--
-			case usable && l.req.Class == Batch && !l.committed && l.req.preemptions < *s.cfg.MaxPreemptions:
+				match(w)
+			case l.req.Class == Batch && !l.committed && l.req.preemptions < *s.cfg.MaxPreemptions:
 				victims = append(victims, l)
 			}
 		}
@@ -683,10 +713,9 @@ func (s *Scheduler) preempt(q *queue, now time.Time) {
 	// The youngest has the least to lose.
 	sort.Slice(victims, func(i, j int) bool { return victims[i].start.After(victims[j].start) })
 	for _, l := range victims {
-		if want <= 0 {
-			return
+		if !match(l.Worker) {
+			continue
 		}
-		want--
 		l.preempting = true
 		l.req.preemptions++
 		l.cancel(ErrPreempted)

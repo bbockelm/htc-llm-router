@@ -11,12 +11,22 @@ import (
 
 	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/fairshare"
+	"github.com/bbockelm/htc-llm-router/internal/perf"
+	"github.com/bbockelm/htc-llm-router/internal/pool"
 	"github.com/bbockelm/htc-llm-router/internal/sched"
+	"github.com/bbockelm/htc-llm-router/internal/store"
+	"github.com/bbockelm/htc-llm-router/internal/tunnel"
 )
 
 // m runs on lab, which allows alice and the gateway lab-gw, and on d, which is
 // open.
 func newRestrictedFleet(t *testing.T) (*Fleet, *removals) {
+	t.Helper()
+	return restrictedFleet(t, "")
+}
+
+// restrictedFleet is newRestrictedFleet with more configuration.
+func restrictedFleet(t *testing.T, extra string) (*Fleet, *removals) {
 	t.Helper()
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	f, p := newTestFleet(t, fmt.Sprintf(`LLM_MODEL_m_DEPLOYMENTS = lab d
@@ -24,7 +34,8 @@ LLM_MODEL_m_MAX_WORKERS = 4
 LLM_DEPLOYMENT_m_lab_PLATFORM = %s
 LLM_DEPLOYMENT_m_lab_ENGINE_COMMAND = /bin/true
 LLM_DEPLOYMENT_m_lab_ALLOWED_USERS = alice
-LLM_DEPLOYMENT_m_lab_ALLOWED_GATEWAYS = lab-gw`, platform))
+LLM_DEPLOYMENT_m_lab_ALLOWED_GATEWAYS = lab-gw
+%s`, platform, extra))
 	ledgers := fairshare.Ledgers{"m": fairshare.New(time.Hour, 1, nil)}
 	f.SetScheduler(sched.New(f.cfg.Models, f.cfg.Queue, f.book, ledgers, f.Outlook, sched.Events{FellBack: f.FellBack}), "pin")
 	return f, p
@@ -142,5 +153,107 @@ LLM_DEPLOYMENT_m_lab_ALLOWED_USERS = alice`, platform))
 	f.scale(t.Context(), f.cfg.Model("o"))
 	if !slices.Equal(p.deployments, []string{"d"}) {
 		t.Errorf("submitted to %v", p.deployments)
+	}
+}
+
+// readyWorker puts an idle worker of m's deployment dep into service.
+func readyWorker(f *Fleet, id, dep string) *member {
+	now := time.Now()
+	w := &member{
+		Worker: store.Worker{ID: id, Model: "m", Deployment: dep, JobID: id + ".0"},
+		job:    pool.Job{ID: id + ".0", WorkerID: id, State: pool.Running, Machine: "ep-" + id, StartedAt: now},
+		seen:   true, connected: true, ready: true, readyAt: now, status: tunnel.Ready,
+		conn: &tunnel.Conn{Hello: tunnel.Hello{WorkerID: id, Machine: "ep-" + id, Hardware: "Test GPU"}},
+	}
+	f.mu.Lock()
+	f.workers[id] = w
+	f.mu.Unlock()
+	f.sched.AddWorker(&sched.Worker{ID: id, Key: perf.Key{Hardware: "Test GPU", Model: "m", Deployment: dep}, Machine: "ep-" + id, Slots: 4})
+	return w
+}
+
+// shrinkFor runs the shrinker at the start and at the end of an idle timeout
+// from now.
+func shrinkFor(f *Fleet, m *config.Model, now time.Time) {
+	for _, at := range []time.Time{now, now.Add(f.cfg.Scaling.IdleTimeout.D())} {
+		p := f.plan(m, at)
+		f.shrink(m, p.ds, p.deps, p.inService, p.ready, at)
+	}
+}
+
+// MIN_WORKERS workers go to the open deployment; a lab worker does not count.
+func TestRestrictedMinWorkersAreOpen(t *testing.T) {
+	f, p := restrictedFleet(t, "LLM_MODEL_m_MIN_WORKERS = 1")
+	readyWorker(f, "wl", "lab")
+	f.scale(t.Context(), f.cfg.Model("m"))
+	if !slices.Equal(p.deployments, []string{"d"}) {
+		t.Errorf("submitted to %v, want d", p.deployments)
+	}
+}
+
+// The open worker that MIN_WORKERS keeps stays; an idle lab worker goes.
+func TestRestrictedMinWorkersKeepTheOpenOne(t *testing.T) {
+	f, _ := restrictedFleet(t, "LLM_MODEL_m_MIN_WORKERS = 1")
+	wl := readyWorker(f, "wl", "lab")
+	wd := readyWorker(f, "wd", "d")
+	shrinkFor(f, f.cfg.Model("m"), time.Now())
+	if !wd.drainBy.IsZero() || wl.drainBy.IsZero() {
+		t.Errorf("open worker given up %v, lab worker given up %v", !wd.drainBy.IsZero(), !wl.drainBy.IsZero())
+	}
+}
+
+// A lease from a caller the lab does not allow keeps no lab worker, even when
+// the open deployment cannot start one.
+func TestRestrictedOutsiderLeaseKeepsNoLabWorker(t *testing.T) {
+	for _, user := range []string{"bob", "alice"} {
+		f, _ := newRestrictedFleet(t)
+		m := f.cfg.Model("m")
+		wl := readyWorker(f, "wl", "lab")
+		f.mu.Lock()
+		f.deps["m/d"] = &depState{failures: 1, until: time.Now().Add(24 * time.Hour)}
+		f.mu.Unlock()
+		mustWarm(t, f, WarmLease{Model: "m", User: user, Vouched: true, Until: time.Now().Add(2 * time.Hour)})
+		shrinkFor(f, m, time.Now())
+		if gone := !wl.drainBy.IsZero(); gone != (user == "bob") {
+			t.Errorf("%s's lease: lab worker given up %v", user, gone)
+		}
+	}
+}
+
+// A request that went elsewhere holds only workers its callers may use.
+func TestRestrictedFallbackHoldsOnlyWhatItsCallersMayUse(t *testing.T) {
+	for _, user := range []string{"bob", "alice"} {
+		f, _ := newRestrictedFleet(t)
+		m := f.cfg.Model("m")
+		wl := readyWorker(f, "wl", "lab")
+		now := time.Now()
+		f.want("m", m.Access(user, "", true), now.Add(f.cfg.Scaling.IdleTimeout.D()/2))
+		shrinkFor(f, m, now)
+		if gone := !wl.drainBy.IsZero(); gone != (user == "bob") {
+			t.Errorf("%s fell back: lab worker given up %v", user, gone)
+		}
+	}
+}
+
+// Callers who may not use a model at all do not want it: they neither hold
+// its workers nor raise the priority of its jobs.
+func TestClosedModelIsNotWanted(t *testing.T) {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	f, _ := newTestFleet(t, fmt.Sprintf(`LLM_MODEL_m_DEPLOYMENTS = lab
+LLM_DEPLOYMENT_m_lab_PLATFORM = %s
+LLM_DEPLOYMENT_m_lab_ENGINE_COMMAND = /bin/true
+LLM_DEPLOYMENT_m_lab_ALLOWED_USERS = alice`, platform))
+	ledgers := fairshare.Ledgers{"m": fairshare.New(time.Hour, 1, nil)}
+	f.SetScheduler(sched.New(f.cfg.Models, f.cfg.Queue, f.book, ledgers, f.Outlook, sched.Events{FellBack: f.FellBack}), "pin")
+	m := f.cfg.Model("m")
+	wl := readyWorker(f, "wl", "lab")
+	now := time.Now()
+	f.want("m", 0, now.Add(f.cfg.Scaling.IdleTimeout.D()/2))
+	if ds := f.plan(m, now).ds; slices.ContainsFunc(ds, func(d demand) bool { return d.wanted }) {
+		t.Errorf("demands %+v", ds)
+	}
+	shrinkFor(f, m, now)
+	if wl.drainBy.IsZero() {
+		t.Error("an outsider's fallback kept the lab worker")
 	}
 }

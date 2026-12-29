@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -100,10 +101,39 @@ func TestWarmLeaseKeepsTheLastWorker(t *testing.T) {
 		ready := f.sched.Stats("m").Workers
 		deps := []supply{{name: "d", ready: 1, speed: 1}}
 		m := f.cfg.Model("m")
-		f.shrink(m, ds, time.Time{}, deps, []float64{1}, ready, now)
-		f.shrink(m, ds, time.Time{}, deps, []float64{1}, ready, now.Add(f.cfg.Scaling.IdleTimeout.D()))
+		f.shrink(m, ds, deps, []float64{1}, ready, now)
+		f.shrink(m, ds, deps, []float64{1}, ready, now.Add(f.cfg.Scaling.IdleTimeout.D()))
 		if gone := !w.drainBy.IsZero(); gone == leased {
 			t.Errorf("leased %v: worker given up %v", leased, gone)
+		}
+	}
+}
+
+// TestWarmLeaseGivesUpExtraJobs: while a lease waits for its worker, idle jobs
+// beyond the one it keeps may go.
+func TestWarmLeaseGivesUpExtraJobs(t *testing.T) {
+	for _, n := range []int{2, 1} {
+		f, _ := warmFleet(t)
+		m := f.cfg.Model("m")
+		now := time.Now()
+		for i := range n {
+			id := fmt.Sprintf("w%d", i)
+			f.workers[id] = &member{Worker: store.Worker{ID: id, Model: "m", Deployment: "d", JobID: id + ".0"},
+				job: pool.Job{ID: id + ".0", WorkerID: id, State: pool.Idle}, idle: now}
+		}
+		mustWarm(t, f, WarmLease{Model: "m", User: "alice", Vouched: true, Until: now.Add(time.Hour)})
+		for _, at := range []time.Time{now, now.Add(f.cfg.Scaling.IdleTimeout.D())} {
+			p := f.plan(m, at)
+			f.shrink(m, p.ds, p.deps, p.inService, p.ready, at)
+		}
+		gone := 0
+		for _, w := range f.workers {
+			if !w.drainBy.IsZero() {
+				gone++
+			}
+		}
+		if gone != n-1 {
+			t.Errorf("%d idle jobs and a lease: %d given up, want %d", n, gone, n-1)
 		}
 	}
 }

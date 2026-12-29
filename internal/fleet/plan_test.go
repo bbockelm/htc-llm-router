@@ -53,7 +53,7 @@ func TestGrow(t *testing.T) {
 	}
 }
 
-func TestSurplus(t *testing.T) {
+func TestSpare(t *testing.T) {
 	for _, x := range []struct {
 		name            string
 		d               demand
@@ -68,7 +68,8 @@ func TestSurplus(t *testing.T) {
 		{"a warm lease keeps the last worker", demand{leased: true}, 1, 1, false},
 		{"but not two", demand{leased: true}, 2, 1, true},
 	} {
-		if got := surplus(scaling, []demand{x.d}, []supply{{name: "d"}}, []float64{x.capacity - x.speed}); got != x.want {
+		deps := []supply{{name: "d", ready: int(x.capacity / x.speed), speed: x.speed}}
+		if got := spare(scaling, []demand{x.d}, deps, []float64{x.capacity}, []float64{x.capacity - x.speed}, 0); got != x.want {
 			t.Errorf("%s: %v", x.name, got)
 		}
 	}
@@ -124,25 +125,38 @@ func TestGrowRestricted(t *testing.T) {
 	}
 }
 
-func TestSurplusRestricted(t *testing.T) {
-	deps := []supply{{name: "lab", only: 1}, {name: "shared"}}
+// lab allows the callers whose demands have access 1; shared is open. Each
+// case gives up one worker of victim.
+func TestSpareRestricted(t *testing.T) {
+	const lab, shared = 0, 1
 	for _, x := range []struct {
-		name string
-		ds   []demand
-		free []float64
-		want bool
+		name   string
+		ds     []demand
+		ready  [2]int
+		victim int
+		want   bool
 	}{
-		{"the lab's worker, with only others' load", []demand{{interactiveRate: 0.4}}, []float64{0, 1}, true},
-		{"the last open worker, though the lab has room", []demand{{inflight: 1}}, []float64{2, 0}, false},
+		{"the lab's worker, with only others' load", []demand{{interactiveRate: 0.4}}, [2]int{1, 1}, lab, true},
+		{"the last open worker, though the lab has room", []demand{{inflight: 1}}, [2]int{2, 1}, shared, false},
 		{"the lab's worker, with the open one busy with others", []demand{{interactiveRate: 0.5}, {access: 1, interactiveRate: 0.3}},
-			[]float64{0, 1}, false},
+			[2]int{1, 1}, lab, false},
 		{"the lab's worker, with room on the open one", []demand{{interactiveRate: 0.2}, {access: 1, interactiveRate: 0.2}},
-			[]float64{0, 1}, true},
-		{"the last worker a lease's holder may use", []demand{{access: 1, leased: true}}, []float64{0, 0}, false},
-		{"the lab's worker, with others' lease on the open one", []demand{{leased: true}}, []float64{0, 1}, true},
-		{"the open worker, with others' lease, though the lab has room", []demand{{leased: true}}, []float64{1, 0}, false},
+			[2]int{1, 1}, lab, true},
+		{"the last worker a lease's holder may use", []demand{{access: 1, leased: true}}, [2]int{1, 0}, lab, false},
+		{"the lab's worker, with others' lease on the open one", []demand{{leased: true}}, [2]int{1, 1}, lab, true},
+		{"the open worker, with others' lease, though the lab has room", []demand{{leased: true}}, [2]int{1, 1}, shared, false},
+		// Callers who may not use a worker do not keep it, even if nothing
+		// else serves them.
+		{"the lab's worker, with others' lease and no open worker", []demand{{leased: true}}, [2]int{1, 0}, lab, true},
+		{"the lab's worker, with others waiting and no open worker", []demand{{interactiveCount: 2, interactiveQueue: 1}}, [2]int{1, 0}, lab, true},
+		{"the lab's last worker, with the lab's callers waiting", []demand{{access: 1, interactiveCount: 2, interactiveQueue: 1}},
+			[2]int{1, 0}, lab, false},
 	} {
-		if got := surplus(scaling, x.ds, deps, x.free); got != x.want {
+		deps := []supply{{name: "lab", only: 1, ready: x.ready[lab], speed: 1}, {name: "shared", ready: x.ready[shared], speed: 1}}
+		before := []float64{float64(x.ready[lab]), float64(x.ready[shared])}
+		after := slices.Clone(before)
+		after[x.victim]--
+		if got := spare(scaling, x.ds, deps, before, after, x.victim); got != x.want {
 			t.Errorf("%s: %v", x.name, got)
 		}
 	}

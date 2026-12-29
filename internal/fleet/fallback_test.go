@@ -44,12 +44,13 @@ func TestFallbackCountsAsUse(t *testing.T) {
 	t0 := time.Now()
 	fellBack := t0.Add(10 * time.Minute)
 	inService := []float64{1}
-	f.shrink(m, nil, fellBack, deps, inService, nil, t0)
-	f.shrink(m, nil, fellBack, deps, inService, nil, t0.Add(idle))
+	ds := []demand{{wanted: true, wantedAt: fellBack}}
+	f.shrink(m, ds, deps, inService, nil, t0)
+	f.shrink(m, ds, deps, inService, nil, t0.Add(idle))
 	if !w.drainBy.IsZero() {
 		t.Fatalf("given up %v after the surplus began, %v after a request went elsewhere", idle, idle-10*time.Minute)
 	}
-	f.shrink(m, nil, fellBack, deps, inService, nil, fellBack.Add(idle))
+	f.shrink(m, ds, deps, inService, nil, fellBack.Add(idle))
 	if w.drainBy.IsZero() {
 		t.Fatal("kept past the idle timeout")
 	}

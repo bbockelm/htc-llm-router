@@ -3,6 +3,7 @@ package sched
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -306,6 +307,10 @@ func TestClosedModelFallsBack(t *testing.T) {
 		if l := granted(got); l == nil || l.Worker.ID != "ss" || r.FellBackFrom() != "closed" {
 			t.Fatalf("bob got %v from %q", l, r.FellBackFrom())
 		}
+		// Bob cannot use closed, so he does not want it.
+		if len(f.fellBy) != 0 {
+			t.Errorf("closed counts as wanted by %v", f.fellBy)
+		}
 
 		b := rsReq("bob", "", "closed", Batch)
 		b.Fallbacks = r.Fallbacks
@@ -317,5 +322,55 @@ func TestClosedModelFallsBack(t *testing.T) {
 		if _, err := f.Acquire(t.Context(), n); !errors.Is(err, ErrForbidden) {
 			t.Errorf("with no fallback bob may use: %v", err)
 		}
+	})
+}
+
+// Each waiting interactive request frees one slot, on a worker it may use.
+// Outsiders waiting for the busy shared worker preempt nothing on the lab, and
+// one request the lab allows preempts one of its batch requests, not three.
+func TestPreemptOnlyForWhoMayUse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupRestricted(t)
+		f.worker("m", "shared", "s")
+		hold, err := f.Acquire(t.Context(), rsReq("carol", "", "m", Interactive))
+		if err != nil || hold.Worker.ID != "s" {
+			t.Fatal(hold, err)
+		}
+		var batches []*Lease
+		for i := range 3 {
+			id := fmt.Sprintf("l%d", i)
+			f.worker("m", "lab", id)
+			r := rsReq("alice", "", "m", Batch)
+			r.ID = id
+			b, err := f.Acquire(t.Context(), r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			batches = append(batches, b)
+		}
+		preempted := func() int {
+			n := 0
+			for _, b := range batches {
+				if errors.Is(context.Cause(b.Context()), ErrPreempted) {
+					n++
+				}
+			}
+			return n
+		}
+		for i := range 2 {
+			f.wait(t.Context(), rsReq(fmt.Sprintf("bob%d", i), "", "m", Interactive))
+		}
+		if n := preempted(); n != 0 {
+			t.Errorf("outsiders preempted %d lab batch requests", n)
+		}
+		f.wait(t.Context(), rsReq("alice2", "gw", "m", Interactive))
+		if n := preempted(); n != 1 {
+			t.Errorf("one lab interactive request preempted %d lab batch requests", n)
+		}
+		for _, b := range batches {
+			b.Release(Neutral)
+		}
+		hold.Release(Succeeded)
+		synctest.Wait()
 	})
 }

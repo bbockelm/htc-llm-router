@@ -164,8 +164,8 @@ LLM_DEPLOYMENT_m_e_ENGINE_COMMAND = /bin/true`, platform))
 		deps := []supply{{name: "d", ready: 1, speed: slow}, {name: "e", ready: 1, speed: fast}}
 		inService := []float64{slow, fast}
 		now := time.Now()
-		f.shrink(m, []demand{c.d}, time.Time{}, deps, inService, slices.Clone(ready), now)
-		f.shrink(m, []demand{c.d}, time.Time{}, deps, inService, slices.Clone(ready), now.Add(f.cfg.Scaling.IdleTimeout.D()))
+		f.shrink(m, []demand{c.d}, deps, inService, slices.Clone(ready), now)
+		f.shrink(m, []demand{c.d}, deps, inService, slices.Clone(ready), now.Add(f.cfg.Scaling.IdleTimeout.D()))
 		var gone []string
 		for _, w := range []*member{wd, we} {
 			if !w.drainBy.IsZero() {
