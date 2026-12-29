@@ -257,3 +257,52 @@ LLM_DEPLOYMENT_m_lab_ALLOWED_USERS = alice`, platform))
 		t.Error("an outsider's fallback kept the lab worker")
 	}
 }
+
+// An open worker held for outsiders who want the model does not shield the
+// idle lab worker no one wants.
+func TestRestrictedHeldWorkerShieldsNoOther(t *testing.T) {
+	f, _ := newRestrictedFleet(t)
+	m := f.cfg.Model("m")
+	wl := readyWorker(f, "wl", "lab")
+	wd := readyWorker(f, "wd", "d")
+	now := time.Now()
+	idle := f.cfg.Scaling.IdleTimeout.D()
+	for _, at := range []time.Time{now, now.Add(idle), now.Add(idle * 5 / 4)} {
+		f.want("m", 0, at.Add(-time.Second))
+		p := f.plan(m, at)
+		f.shrink(m, p.ds, p.deps, p.inService, p.ready, at)
+	}
+	if wl.drainBy.IsZero() || !wd.drainBy.IsZero() {
+		t.Errorf("lab worker given up %v, open worker given up %v", !wl.drainBy.IsZero(), !wd.drainBy.IsZero())
+	}
+}
+
+// Outsiders waiting for the open deployment do not keep an idle lab job, with
+// no worker ready; a request the lab allows does.
+func TestRestrictedOutsidersKeepNoLabJob(t *testing.T) {
+	for _, c := range []struct {
+		user string
+		kept bool
+	}{{"bob", false}, {"alice", true}} {
+		f, _ := newRestrictedFleet(t)
+		m := f.cfg.Model("m")
+		now := time.Now()
+		w := &member{Worker: store.Worker{ID: "wl", Model: "m", Deployment: "lab", JobID: "1.0"},
+			job: pool.Job{ID: "1.0", WorkerID: "wl", State: pool.Idle}, idle: now}
+		f.mu.Lock()
+		f.workers["wl"] = w
+		f.mu.Unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			_, _ = f.sched.Acquire(ctx, &sched.Request{ID: "r", User: c.user, Vouched: true, Model: "m", PromptTokens: 1, ExpectedOutput: 1})
+		}()
+		for f.sched.Stats("m").Queued[sched.Interactive] == 0 {
+			runtime.Gosched()
+		}
+		shrinkFor(f, m, now)
+		cancel()
+		if kept := w.drainBy.IsZero(); kept != c.kept {
+			t.Errorf("%s waiting: lab job kept %v", c.user, kept)
+		}
+	}
+}

@@ -952,15 +952,12 @@ func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deploymen
 func (f *Fleet) shrink(m *config.Model, ds []demand, deps []supply, inService []float64, ready []sched.WorkerStat, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	total, idle, queued := 0, 0, 0
+	total, idle := 0, 0
 	for _, s := range deps {
 		if !s.fixed {
 			total += s.ready + s.pending
 			idle += s.idle
 		}
-	}
-	for _, d := range ds {
-		queued += d.interactiveCount + d.batchCount
 	}
 	if total > m.MaxWorkers && total-idle >= m.MaxWorkers {
 		// A deployment that could not get a machine was passed over for another
@@ -993,14 +990,47 @@ func (f *Fleet) shrink(m *config.Model, ds []demand, deps []supply, inService []
 		}
 		return !base(deps[at]) || low > m.MinWorkers
 	}
+	// A worker is held while callers who may use it want the model: holdAt
+	// is when they last did.
+	holdAt := func(at int) time.Time {
+		var t time.Time
+		for _, d := range ds {
+			if d.wanted && (at < 0 || d.may(deps[at])) && d.wantedAt.After(t) {
+				t = d.wantedAt
+			}
+		}
+		return t
+	}
+	// queuedFor counts the requests waiting that may use a worker of deps[at].
+	queuedFor := func(at int) int {
+		n := 0
+		for _, d := range ds {
+			if at < 0 || d.may(deps[at]) {
+				n += d.interactiveCount + d.batchCount
+			}
+		}
+		return n
+	}
+	// ok reports whether a worker of deps[at] may go now, with after the
+	// capacity in service without it. A worker that may go but for being
+	// held is noted, so that the surplus keeps counting.
+	held := false
+	ok := func(at int, after []float64) bool {
+		if !aboveMin(at) || !spare(f.cfg.Scaling, ds, deps, inService, after, at) {
+			return false
+		}
+		if now.Sub(holdAt(at)) < f.cfg.Scaling.IdleTimeout.D() {
+			held = true
+			return false
+		}
+		return true
+	}
 	var victim *member
-	if len(ready) > 0 || queued == 0 {
-		for _, w := range f.workers {
-			if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle &&
-				(victim == nil || rank(m, w) > rank(m, victim)) {
-				if at := index(w.Deployment); aboveMin(at) && spare(f.cfg.Scaling, ds, deps, inService, inService, at) {
-					victim = w
-				}
+	for _, w := range f.workers {
+		if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle &&
+			(victim == nil || rank(m, w) > rank(m, victim)) {
+			if at := index(w.Deployment); (len(ready) > 0 || queuedFor(at) == 0) && ok(at, inService) {
+				victim = w
 			}
 		}
 	}
@@ -1024,34 +1054,30 @@ func (f *Fleet) shrink(m *config.Model, ds []demand, deps []supply, inService []
 				continue
 			}
 			at := index(s.Key.Deployment)
-			if !aboveMin(at) {
-				continue
-			}
 			after := slices.Clone(inService)
 			if at >= 0 {
 				after[at] -= s.Speed
 			}
-			if spare(f.cfg.Scaling, ds, deps, inService, after, at) {
+			if ok(at, after) {
 				victim = w
 				break
 			}
 		}
 	}
-	if victim == nil {
+	if victim == nil && !held {
 		delete(f.surplus, m.Name)
 		return
 	}
-	since, ok := f.surplus[m.Name]
-	if !ok {
+	since, found := f.surplus[m.Name]
+	if !found {
 		f.surplus[m.Name] = now
 		return
 	}
-	// A worker is held while callers who may use it want the model.
-	at := index(victim.Deployment)
-	for _, d := range ds {
-		if d.wanted && (at < 0 || d.may(deps[at])) && d.wantedAt.After(since) {
-			since = d.wantedAt
-		}
+	if victim == nil {
+		return
+	}
+	if t := holdAt(index(victim.Deployment)); t.After(since) {
+		since = t
 	}
 	if now.Sub(since) < f.cfg.Scaling.IdleTimeout.D() {
 		return

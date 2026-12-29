@@ -670,10 +670,23 @@ func (s *Scheduler) preempt(q *queue, now time.Time) {
 		return
 	}
 	var ready []*Worker
+	var victims, preempting []*Lease
 	for _, w := range q.workers {
-		if w.state == Ready {
-			ready = append(ready, w)
+		if w.state != Ready {
+			continue
 		}
+		ready = append(ready, w)
+		for l := range w.inflight {
+			switch {
+			case l.preempting:
+				preempting = append(preempting, l)
+			case l.req.Class == Batch && !l.committed && l.req.preemptions < *s.cfg.MaxPreemptions:
+				victims = append(victims, l)
+			}
+		}
+	}
+	if len(victims) == 0 {
+		return
 	}
 	fits := func(r *Request, w *Worker) bool { return r.mayUse(w) && !r.avoids(w, now) }
 	choice := make(map[*Request]int, len(heads))
@@ -699,16 +712,8 @@ func (s *Scheduler) preempt(q *queue, now time.Time) {
 		}
 		return best != nil
 	}
-	var victims []*Lease
-	for _, w := range ready {
-		for l := range w.inflight {
-			switch {
-			case l.preempting:
-				match(w)
-			case l.req.Class == Batch && !l.committed && l.req.preemptions < *s.cfg.MaxPreemptions:
-				victims = append(victims, l)
-			}
-		}
+	for _, l := range preempting {
+		match(l.Worker)
 	}
 	// The youngest has the least to lose.
 	sort.Slice(victims, func(i, j int) bool { return victims[i].start.After(victims[j].start) })
