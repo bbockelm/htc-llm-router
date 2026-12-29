@@ -119,6 +119,61 @@ func TestFallBackAfterTheWait(t *testing.T) {
 	})
 }
 
+// With FallbackWhenBusy, a request waiting for a busy model falls back after
+// FallbackAfter, as from a model with no worker.
+func TestFallBackFromABusyModelWhenAsked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.worker("big", "b")
+		f.worker("small", "s")
+		busy := f.busy("big")
+		r := fbReq("a", Interactive, "small")
+		r.FallbackWhenBusy = true
+		got := f.wait(t.Context(), r)
+		time.Sleep(time.Minute - time.Second)
+		synctest.Wait()
+		if l := granted(got); l != nil {
+			t.Fatalf("fell back to %s before FallbackAfter", l.Worker.ID)
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		l := granted(got)
+		if l == nil || l.Worker.ID != "s" || r.FellBackFrom() != "big" {
+			t.Fatalf("got %v, from %q", l, r.FellBackFrom())
+		}
+		if !slices.Equal(f.moves, []string{"big>small"}) {
+			t.Errorf("events %v", f.moves)
+		}
+		busy.Release(Succeeded)
+		l.Release(Succeeded)
+	})
+}
+
+// With FallbackWhenBusy, a request whose fallback is full too goes to
+// whichever frees first: here, the model it asked for.
+func TestBusyFallBackWaitsForEither(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.worker("big", "b")
+		f.worker("small", "s")
+		busyBig, busySmall := f.busy("big"), f.busy("small")
+		r := fbReq("a", Interactive, "small")
+		r.FallbackWhenBusy = true
+		got := f.wait(t.Context(), r)
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if l := granted(got); l != nil {
+			t.Fatalf("got %s with both models full", l.Worker.ID)
+		}
+		busyBig.Release(Succeeded)
+		synctest.Wait()
+		if l := granted(got); l == nil || l.Worker.ID != "b" || r.FellBackFrom() != "" {
+			t.Fatalf("got %v, from %q", l, r.FellBackFrom())
+		}
+		busySmall.Release(Succeeded)
+	})
+}
+
 // A model with a ready worker that is busy is waited for.
 func TestNoFallBackFromABusyModel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

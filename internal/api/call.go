@@ -98,7 +98,7 @@ func newCall(s *Server, api, user string, class sched.Class, m *config.Model, b 
 		r.ExpectedOutput = s.Book.ExpectedOutput(m.Name, class.String(), outputLimit(b)) * max(b.integer("n"), 1)
 	}
 	if class == sched.Interactive && fallsBack(api, b) {
-		r.FallbackAfter = m.FallbackAfter.D()
+		r.FallbackAfter, r.FallbackWhenBusy = m.FallbackAfter.D(), m.FallbackWhenBusy
 		for _, fb := range m.Fallbacks {
 			n := s.Book.EstimateTokens(fb.Name, c.bytes)
 			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength {

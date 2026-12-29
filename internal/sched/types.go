@@ -86,11 +86,13 @@ type Request struct {
 	PromptTokens   int
 	ExpectedOutput int
 	// Fallbacks may answer an interactive request instead of Model once it
-	// has waited FallbackAfter while Model has no ready worker: the first
-	// that has a free slot. A request falls back at most once, and only
-	// before its first attempt.
-	Fallbacks     []Alternative
-	FallbackAfter time.Duration
+	// has waited FallbackAfter while Model has no ready worker, or with
+	// FallbackWhenBusy while it is still waiting: the first that has a free
+	// slot. A request falls back at most once, and only before its first
+	// attempt.
+	Fallbacks        []Alternative
+	FallbackAfter    time.Duration
+	FallbackWhenBusy bool
 
 	enqueued    time.Time
 	cost        float64 // normalized GPU-seconds, estimated

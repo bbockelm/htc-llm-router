@@ -154,6 +154,7 @@ that are plain numbers in `$_CONDOR_MACHINE_AD` and `$_CONDOR_JOB_AD`.
 | `LLM_MODEL_<tag>_DEPLOYMENTS` | | list of deployment tags, most preferred first. New workers go to the first that can take one; surplus workers of the last go first |
 | `LLM_MODEL_<tag>_FALLBACK` | | list of model tags from `LLM_ROUTER_MODELS`. Models that may answer an interactive request for this one; see below |
 | `LLM_MODEL_<tag>_FALLBACK_AFTER` | 60 | seconds. How long an interactive request waits before it may fall back |
+| `LLM_MODEL_<tag>_FALLBACK_WHEN_BUSY` | false | Fall back from a model whose workers are ready but busy, too |
 
 ### Fallback
 
@@ -162,7 +163,12 @@ waited `FALLBACK_AFTER` and the model has no ready worker. It goes to the first
 model in the list with a free slot that supports the request's API and whose
 context holds the prompt. If none has, it waits, and goes to whichever of the
 model it asked for and its fallbacks can take it first. A ready model whose
-workers are all busy is waited for.
+workers are all busy is waited for, unless `FALLBACK_WHEN_BUSY` is true.
+
+With `FALLBACK_WHEN_BUSY`, a fallback can be a second model for the same
+server at a fixed address: the model's own slots are shared fairly between
+users, and requests that have waited `FALLBACK_AFTER` go to the server's extra
+slots in the fallback.
 
 Only `/v1/chat/completions`, `/v1/messages` and `/v1/responses` requests fall
 back; a `/v1/responses` request with `previous_response_id` or `conversation`

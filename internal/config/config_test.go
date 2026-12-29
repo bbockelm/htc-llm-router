@@ -163,8 +163,12 @@ LLM_MODEL_m_FALLBACK_AFTER = 90s
 		t.Errorf("small: %+v", s)
 	}
 	c, err = load(t, twoModels+"LLM_MODEL_m_FALLBACK = small\nLLM_MODEL_m_FALLBACK_AFTER = 0\n")
-	if err != nil || c.Model("m").FallbackAfter.D() != 0 {
+	if err != nil || c.Model("m").FallbackAfter.D() != 0 || c.Model("m").FallbackWhenBusy {
 		t.Errorf("FALLBACK_AFTER = 0: %v", err)
+	}
+	c, err = load(t, twoModels+"LLM_MODEL_m_FALLBACK = small\nLLM_MODEL_m_FALLBACK_WHEN_BUSY = true\n")
+	if err != nil || !c.Model("m").FallbackWhenBusy {
+		t.Errorf("FALLBACK_WHEN_BUSY = true: %v", err)
 	}
 
 	for _, x := range []struct{ extra, want string }{
@@ -173,6 +177,7 @@ LLM_MODEL_m_FALLBACK_AFTER = 90s
 		{"LLM_MODEL_m_FALLBACK = small m", "cannot fall back to itself"},
 		{"LLM_MODEL_m_FALLBACK = small SMALL", "lists SMALL twice"},
 		{"LLM_MODEL_m_FALLBACK = small\nLLM_MODEL_m_FALLBACK_AFTER = soon", "LLM_MODEL_m_FALLBACK_AFTER = soon"},
+		{"LLM_MODEL_m_FALLBACK_WHEN_BUSY = true", "LLM_MODEL_m_FALLBACK_WHEN_BUSY needs LLM_MODEL_m_FALLBACK"},
 	} {
 		_, err := load(t, twoModels+x.extra+"\n")
 		if err == nil || !strings.Contains(err.Error(), x.want) {
