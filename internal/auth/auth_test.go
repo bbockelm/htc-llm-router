@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -336,5 +337,52 @@ func TestVouched(t *testing.T) {
 	}
 	if a := (Caller{Kind: User, User: "alice"}).Access(m); a != 1 {
 		t.Errorf("alice's user token: access %b", a)
+	}
+}
+
+// TestVerifyCachesMisses: a secret that matches no token is refused from
+// memory for a while, so that guessing costs no database lookup; a token
+// minted meanwhile works at once.
+func TestVerifyCachesMisses(t *testing.T) {
+	cfg, tk, now := testEnv(t)
+	bogus := Prefix + "nonesuch"
+	if _, err := tk.Verify(t.Context(), bogus); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("bogus: %v", err)
+	}
+	// A minted token is not shadowed by a miss for its hash.
+	secret, _ := create(t, cfg, tk, Spec{Kind: User, User: "alice"})
+	tk.mu.Lock()
+	tk.missed[string(hash(secret))] = *now
+	tk.mu.Unlock()
+	secret2, _ := create(t, cfg, tk, Spec{Kind: User, User: "bob"})
+	if _, err := tk.Verify(t.Context(), secret2); err != nil {
+		t.Errorf("minted after a miss: %v", err)
+	}
+
+	if err := tk.store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(cacheFor - time.Second)
+	if _, err := tk.Verify(t.Context(), bogus); !errors.Is(err, ErrInvalid) {
+		t.Errorf("a recent miss asked the database: %v", err)
+	}
+	*now = now.Add(time.Second)
+	if _, err := tk.Verify(t.Context(), bogus); err == nil || errors.Is(err, ErrInvalid) {
+		t.Errorf("after the cache time, the database is asked: %v", err)
+	}
+}
+
+// TestMissCacheIsBounded: misses beyond missMax do not grow memory without
+// bound.
+func TestMissCacheIsBounded(t *testing.T) {
+	_, tk, _ := testEnv(t)
+	for i := range missMax + 10 {
+		_, _ = tk.Verify(t.Context(), fmt.Sprintf("%sguess%d", Prefix, i))
+	}
+	tk.mu.Lock()
+	n := len(tk.missed)
+	tk.mu.Unlock()
+	if n > missMax {
+		t.Errorf("%d misses kept", n)
 	}
 }

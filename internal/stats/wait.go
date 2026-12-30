@@ -98,18 +98,35 @@ type watcher struct {
 }
 
 // view is what a caller may use of each model's restricted deployments, on
-// top of what the public page counts. The nil view is anonymous.
-type view map[string]config.Access
+// top of what the public page counts, and which models its token may not
+// use. The zero view is anonymous.
+type view struct {
+	access map[string]config.Access
+	barred map[string]bool
+}
 
 // key names the view among those of the models.
 func (v view) key(models []*config.Model) string {
 	var b strings.Builder
 	for _, m := range models {
-		if a := v[m.Name]; a != 0 {
+		if a := v.access[m.Name]; a != 0 {
 			fmt.Fprintf(&b, "%s=%x;", m.Name, uint64(a))
 		}
 	}
+	b.WriteString("!")
+	for _, m := range models {
+		if v.barred[m.Name] {
+			fmt.Fprintf(&b, "%s;", m.Name)
+		}
+	}
 	return b.String()
+}
+
+// fallsBack reports whether the view's requests for m may fall back to f: the
+// token may use f, or m is one the token may not use, which the view shows as
+// everyone sees it.
+func (v view) fallsBack(m, f *config.Model) bool {
+	return v.barred[m.Name] || !v.barred[f.Name]
 }
 
 // counts reports whether the view counts the copies of a deployment of m:
@@ -117,7 +134,7 @@ func (v view) key(models []*config.Model) string {
 // view may use.
 func (v view) counts(m *config.Model) func(deployment string) bool {
 	shown := publicDeployment(m)
-	a := v[m.Name]
+	a := v.access[m.Name]
 	return func(d string) bool {
 		only := m.OnlyFor(d)
 		return shown(d) || (only != 0 && a&only != 0)
@@ -129,7 +146,7 @@ func (v view) counts(m *config.Model) func(deployment string) bool {
 // restricted one the view may use.
 func (v view) mayFallBack(f *config.Model, d string) bool {
 	only := f.OnlyFor(d)
-	return only == 0 || v[f.Name]&only != 0
+	return only == 0 || v.access[f.Name]&only != 0
 }
 
 // viewState is one view's readings and waiters.
@@ -207,7 +224,7 @@ func (s *Server) availability(now time.Time, stats map[string]sched.Stats, membe
 			fb.After = m.FallbackAfter.D().Seconds()
 		}
 		for _, f := range m.Fallbacks {
-			if usable[f.Name] > 0 {
+			if usable[f.Name] > 0 && v.fallsBack(m, f) {
 				fb.Ready = append(fb.Ready, f.Name)
 			}
 		}
@@ -244,39 +261,43 @@ func (s *Server) readAvailability(now time.Time, stats map[string]sched.Stats, m
 // apart; a caller that needs a newer one waits for its turn.
 func (s *Server) current(ctx context.Context, vs *viewState, since time.Time) (*reading, <-chan struct{}, error) {
 	w := &s.watch
-	w.mu.Lock()
-	if vs.snap != nil && !vs.snap.at.Before(since) {
-		defer w.mu.Unlock()
-		return vs.snap, vs.changed, nil
-	}
-	w.mu.Unlock()
-
-	w.build.Lock()
-	defer w.build.Unlock()
-	w.mu.Lock()
-	snap := vs.snap
-	w.mu.Unlock()
-	if snap != nil && !snap.at.Before(since) {
+	fresh := func() (*reading, <-chan struct{}, bool) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		return vs.snap, vs.changed, nil
+		if vs.snap != nil && !vs.snap.at.Before(since) {
+			return vs.snap, vs.changed, true
+		}
+		return vs.snap, nil, false
 	}
-	if snap != nil {
-		if wait := rebuildGap - s.now().Sub(snap.at); wait > 0 {
-			t := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return nil, nil, context.Cause(ctx)
-			case <-t.C:
+	for {
+		if rd, ch, ok := fresh(); ok {
+			return rd, ch, nil
+		}
+		w.build.Lock()
+		rd, ch, ok := fresh()
+		if ok {
+			w.build.Unlock()
+			return rd, ch, nil
+		}
+		// Too soon after the view's last reading: wait without holding up
+		// the other views, then look again.
+		if rd != nil {
+			if wait := rebuildGap - s.now().Sub(rd.at); wait > 0 {
+				w.build.Unlock()
+				t := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return nil, nil, context.Cause(ctx)
+				case <-t.C:
+				}
+				continue
 			}
 		}
+		stats, members := s.look()
+		s.refresh(vs, s.now(), stats, members)
+		w.build.Unlock()
 	}
-	stats, members := s.look()
-	s.refresh(vs, s.now(), stats, members)
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return vs.snap, vs.changed, nil
 }
 
 // refresh takes a new reading of the view and wakes its waiters if the
@@ -389,17 +410,22 @@ func (s *Server) leave(vs *viewState) {
 	s.watch.mu.Unlock()
 }
 
+// presentsSecret reports whether r carries an API token or key, as a bearer
+// token or in X-Api-Key.
+func presentsSecret(r *http.Request) bool {
+	if scheme, b, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") && strings.TrimSpace(b) != "" {
+		return true
+	}
+	return r.Header.Get("X-Api-Key") != ""
+}
+
 // caller finds the view of whoever sent r, and when its token expires, if
 // ever. A request that presents no API token or key is anonymous, whatever
 // its headers say; one that presents a token or key is identified as the API
 // identifies it, and refused as the API would refuse it.
 func (s *Server) caller(r *http.Request) (view, time.Time, *auth.Error) {
-	bearer := false
-	if scheme, b, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
-		bearer = strings.TrimSpace(b) != ""
-	}
-	if s.Auth == nil || (!bearer && r.Header.Get("X-Api-Key") == "") {
-		return nil, time.Time{}, nil
+	if s.Auth == nil || !presentsSecret(r) {
+		return view{}, time.Time{}, nil
 	}
 	c, err := s.Auth.Identify(r)
 	if err != nil {
@@ -410,18 +436,22 @@ func (s *Server) caller(r *http.Request) (view, time.Time, *auth.Error) {
 		if ae.Status >= 500 && s.Log != nil {
 			s.Log.Error("cannot identify a public waiter", "err", err)
 		}
-		return nil, time.Time{}, ae
+		return view{}, time.Time{}, ae
 	}
 	var v view
 	for _, m := range s.Config.Models {
 		if !c.MayUse(m) {
+			if v.barred == nil {
+				v.barred = map[string]bool{}
+			}
+			v.barred[m.Name] = true
 			continue
 		}
 		if a := c.Access(m); a != 0 {
-			if v == nil {
-				v = view{}
+			if v.access == nil {
+				v.access = map[string]config.Access{}
 			}
-			v[m.Name] = a
+			v.access[m.Name] = a
 		}
 	}
 	return v, c.Expires, nil
@@ -434,6 +464,11 @@ func (s *Server) serveModel(w http.ResponseWriter, r *http.Request) {
 	if !ok || (op != "events" && op != "wait") || s.waiters() == 0 {
 		http.NotFound(w, r)
 		return
+	}
+	// What a caller with a token sees is its own.
+	w.Header().Set("Vary", "Authorization, X-Api-Key")
+	if presentsSecret(r) {
+		w.Header().Set("Cache-Control", "private, no-store")
 	}
 	v, expires, ae := s.caller(r)
 	if ae != nil {
@@ -645,8 +680,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, vs *viewSta
 	rc := http.NewResponseController(w)
 	h := w.Header()
 	h.Set("Content-Type", "text/event-stream; charset=utf-8")
-	h.Set("Cache-Control", "no-cache")
-	h.Set("X-Accel-Buffering", "no")
+	h.Set("X-Accel-Buffering", "no") // secure and serveModel set Cache-Control
 	w.WriteHeader(http.StatusOK)
 	send := func(b []byte) bool {
 		_ = rc.SetWriteDeadline(time.Now().Add(writeLimit))

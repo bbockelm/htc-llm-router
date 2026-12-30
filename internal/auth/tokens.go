@@ -34,6 +34,10 @@ const (
 	cacheMax = 4096
 )
 
+// Secrets that match no token are refused from memory for cacheFor, at most
+// missMax of them, so that guessing costs no database lookup.
+const missMax = 4096
+
 // maxExpiresIn bounds expires_in.
 const maxExpiresIn = 100 * 365 * 24 * 60 * 60
 
@@ -48,6 +52,8 @@ type Tokens struct {
 	used map[string]time.Time
 	// cache holds tokens looked up lately, by hash.
 	cache map[string]cached
+	// missed holds when hashes that matched no token were looked up.
+	missed map[string]time.Time
 	// revoked are the IDs revoked by this process, refused whatever a
 	// lookup under way when they were revoked returns.
 	revoked map[string]bool
@@ -60,7 +66,7 @@ type cached struct {
 
 // NewTokens keeps tokens in st.
 func NewTokens(st *store.Store) *Tokens {
-	return &Tokens{store: st, used: map[string]time.Time{}, cache: map[string]cached{}, revoked: map[string]bool{}}
+	return &Tokens{store: st, used: map[string]time.Time{}, cache: map[string]cached{}, missed: map[string]time.Time{}, revoked: map[string]bool{}}
 }
 
 func (t *Tokens) clock() time.Time {
@@ -186,6 +192,9 @@ func (t *Tokens) Create(ctx context.Context, cfg *config.Config, s Spec, by stri
 	if err := t.store.PutToken(ctx, tok); err != nil {
 		return "", store.Token{}, err
 	}
+	t.mu.Lock()
+	delete(t.missed, string(tok.Hash))
+	t.mu.Unlock()
 	return secret, tok, nil
 }
 
@@ -196,7 +205,11 @@ func (t *Tokens) Verify(ctx context.Context, secret string) (store.Token, error)
 	now := t.clock()
 	t.mu.Lock()
 	c, hit := t.cache[key]
+	missedAt, missed := t.missed[key]
 	t.mu.Unlock()
+	if !hit && missed && now.Sub(missedAt) < cacheFor {
+		return store.Token{}, ErrInvalid
+	}
 	tok, ok := c.tok, true
 	if !hit || now.Sub(c.at) >= cacheFor {
 		var err error
@@ -206,6 +219,11 @@ func (t *Tokens) Verify(ctx context.Context, secret string) (store.Token, error)
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !ok {
+		t.miss(key, now)
+	} else {
+		delete(t.missed, key)
+	}
 	if !ok || t.revoked[tok.ID] || !tok.RevokedAt.IsZero() || (!tok.ExpiresAt.IsZero() && !now.Before(tok.ExpiresAt)) {
 		delete(t.cache, key)
 		return store.Token{}, ErrInvalid
@@ -225,6 +243,21 @@ func (t *Tokens) Verify(ctx context.Context, secret string) (store.Token, error)
 	}
 	t.used[tok.ID] = now
 	return tok, nil
+}
+
+// miss remembers a hash that matched no token. The caller holds mu.
+func (t *Tokens) miss(key string, now time.Time) {
+	if len(t.missed) >= missMax {
+		for k, at := range t.missed {
+			if now.Sub(at) >= cacheFor {
+				delete(t.missed, k)
+			}
+		}
+		if len(t.missed) >= missMax {
+			clear(t.missed)
+		}
+	}
+	t.missed[key] = now
 }
 
 // State is active, expired or revoked.

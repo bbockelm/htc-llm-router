@@ -142,9 +142,19 @@ a user or gateway a lab deployment allows, a ready lab copy makes the model
 ready, and demand that starts the lab triggers it. A token whose models or
 access give it nothing more of a model sees what everyone sees.
 
+A fallback counts only if the token may use it, as the API falls back only to
+models the token allows.
+
 A token that is invalid, expired or revoked is refused with 401, as by the
 API; it is never taken for no token. Without a token or key the user headers
-are ignored. An event stream ends when its token expires, and a wait times out
+are ignored. Anything sent as a token or key is handled as the API handles it:
+without `LLM_ROUTER_API_KEY_FILE` or `LLM_ROUTER_REQUIRE_TOKEN`, a placeholder
+key that is not a token is anonymous, but the user headers are still checked,
+and a malformed one gets 400; with either set, a dummy such as
+`Bearer EMPTY` gets 401 where sending nothing gets the anonymous answer.
+Answers to a caller that presents a token or key carry
+`Cache-Control: private, no-store`, and every answer
+`Vary: Authorization, X-Api-Key`. An event stream ends when its token expires, and a wait times out
 then; a token revoked during a stream is not noticed until the client
 reconnects. Waiters with tokens share `LLM_ROUTER_PUBLIC_WAITERS` with
 everyone else. The answers still name no deployments, users or gateways. The

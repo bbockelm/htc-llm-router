@@ -199,7 +199,7 @@ func (s *Server) BuildPublic(ctx context.Context, now time.Time) (*PublicStatus,
 		}
 	}
 
-	av := s.availability(now, stats, members, nil)
+	av := s.availability(now, stats, members, view{})
 	out := &PublicStatus{GeneratedAt: now, Models: []PublicModel{}}
 	for _, m := range s.Config.Models {
 		st := stats[m.Name]
