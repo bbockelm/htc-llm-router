@@ -14,13 +14,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bbockelm/htc-llm-router/internal/auth"
+	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/fleet"
 	"github.com/bbockelm/htc-llm-router/internal/sched"
 )
 
 // Anyone may wait for a model under /public/api/models/: as a stream of its
 // states, or by a request that returns once it is ready. Both read one shared
-// reading of the router, refreshed every publicEvery while anyone waits.
+// reading of the router per view, refreshed every publicEvery while anyone
+// waits. A caller with an API token sees, besides what the public page counts,
+// the restricted deployments it may use.
 
 const (
 	// triggerGrace is how long a model may stop being triggered before a
@@ -83,15 +87,57 @@ type WaitResult struct {
 	Availability
 }
 
-// watcher holds the latest availability of every model and wakes waiters
-// when it changes.
+// watcher holds the latest availability of every model in each view and
+// wakes waiters when it changes.
 type watcher struct {
 	build sync.Mutex // one reading at a time
 
-	mu      sync.Mutex
+	mu    sync.Mutex
+	views map[string]*viewState // by view.key
+	open  int                   // waiters, in all views
+}
+
+// view is what a caller may use of each model's restricted deployments, on
+// top of what the public page counts. The nil view is anonymous.
+type view map[string]config.Access
+
+// key names the view among those of the models.
+func (v view) key(models []*config.Model) string {
+	var b strings.Builder
+	for _, m := range models {
+		if a := v[m.Name]; a != 0 {
+			fmt.Fprintf(&b, "%s=%x;", m.Name, uint64(a))
+		}
+	}
+	return b.String()
+}
+
+// counts reports whether the view counts the copies of a deployment of m:
+// those the public page counts, and those of the restricted deployments the
+// view may use.
+func (v view) counts(m *config.Model) func(deployment string) bool {
+	shown := publicDeployment(m)
+	a := v[m.Name]
+	return func(d string) bool {
+		only := m.OnlyFor(d)
+		return shown(d) || (only != 0 && a&only != 0)
+	}
+}
+
+// mayFallBack reports whether the view counts a copy of a deployment of the
+// fallback f: an open deployment, which takes a request from anyone, or a
+// restricted one the view may use.
+func (v view) mayFallBack(f *config.Model, d string) bool {
+	only := f.OnlyFor(d)
+	return only == 0 || v[f.Name]&only != 0
+}
+
+// viewState is one view's readings and waiters.
+type viewState struct {
+	view    view
 	snap    *reading
 	changed chan struct{} // closed when snap.av changes
-	open    int           // waiters
+	open    int
 }
 
 // reading is one look at the router. It is not changed once made.
@@ -114,23 +160,24 @@ func (r *reading) graceEnd(model string) time.Time {
 	return t.Add(triggerGrace)
 }
 
-// availability reads every model's availability from one look at the
-// scheduler and the fleet. A model's copies are those the public page counts:
-// on its open deployments if it has any, or else on all. Its fallbacks count
-// only copies on open deployments, which take a request from anyone.
-func (s *Server) availability(now time.Time, stats map[string]sched.Stats, members []fleet.Member) map[string]*Availability {
+// availability reads every model's availability in a view from one look at
+// the scheduler and the fleet. A model's copies are those the public page
+// counts, on its open deployments if it has any or else on all, and those the
+// view may use. Its fallbacks count copies on open deployments, which take a
+// request from anyone, and those the view may use.
+func (s *Server) availability(now time.Time, stats map[string]sched.Stats, members []fleet.Member, v view) map[string]*Availability {
 	out := map[string]*Availability{}
 	free := map[string]int{}
-	open := map[string]int{}
+	usable := map[string]int{} // copies a fallback request may use
 	for _, m := range s.Config.Models {
 		a := &Availability{Model: m.Name}
-		shown := publicDeployment(m)
+		shown := v.counts(m)
 		for _, w := range stats[m.Name].Workers {
 			if w.State != sched.Ready.String() {
 				continue
 			}
-			if m.OnlyFor(w.Key.Deployment) == 0 {
-				open[m.Name]++
+			if v.mayFallBack(m, w.Key.Deployment) {
+				usable[m.Name]++
 			}
 			if shown(w.Key.Deployment) {
 				a.CopiesReady++
@@ -160,7 +207,7 @@ func (s *Server) availability(now time.Time, stats map[string]sched.Stats, membe
 			fb.After = m.FallbackAfter.D().Seconds()
 		}
 		for _, f := range m.Fallbacks {
-			if open[f.Name] > 0 {
+			if usable[f.Name] > 0 {
 				fb.Ready = append(fb.Ready, f.Name)
 			}
 		}
@@ -171,13 +218,18 @@ func (s *Server) availability(now time.Time, stats map[string]sched.Stats, membe
 	return out
 }
 
-// readAvailability looks at the router now, without the usage history.
-func (s *Server) readAvailability(now time.Time) map[string]*Availability {
+// look reads the scheduler and the fleet now, without the usage history.
+func (s *Server) look() (map[string]sched.Stats, []fleet.Member) {
 	stats := map[string]sched.Stats{}
 	for _, m := range s.Config.Models {
 		stats[m.Name] = s.Sched.Stats(m.Name)
 	}
-	av := s.availability(now, stats, s.Members())
+	return stats, s.Members()
+}
+
+// readAvailability is availability in a view, in whole seconds.
+func (s *Server) readAvailability(now time.Time, stats map[string]sched.Stats, members []fleet.Member, v view) map[string]*Availability {
+	av := s.availability(now, stats, members, v)
 	for _, a := range av {
 		if a.StartsIn != nil {
 			v := math.Round(*a.StartsIn)
@@ -187,27 +239,27 @@ func (s *Server) readAvailability(now time.Time) map[string]*Availability {
 	return av
 }
 
-// current returns a reading taken no earlier than since, and a channel closed
-// when a newer one differs. Readings are at least rebuildGap apart; a caller
-// that needs a newer one waits for its turn.
-func (s *Server) current(ctx context.Context, since time.Time) (*reading, <-chan struct{}, error) {
+// current returns a reading of the view taken no earlier than since, and a
+// channel closed when a newer one differs. Readings are at least rebuildGap
+// apart; a caller that needs a newer one waits for its turn.
+func (s *Server) current(ctx context.Context, vs *viewState, since time.Time) (*reading, <-chan struct{}, error) {
 	w := &s.watch
 	w.mu.Lock()
-	if w.snap != nil && !w.snap.at.Before(since) {
+	if vs.snap != nil && !vs.snap.at.Before(since) {
 		defer w.mu.Unlock()
-		return w.snap, w.changed, nil
+		return vs.snap, vs.changed, nil
 	}
 	w.mu.Unlock()
 
 	w.build.Lock()
 	defer w.build.Unlock()
 	w.mu.Lock()
-	snap := w.snap
+	snap := vs.snap
 	w.mu.Unlock()
 	if snap != nil && !snap.at.Before(since) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
-		return w.snap, w.changed, nil
+		return vs.snap, vs.changed, nil
 	}
 	if snap != nil {
 		if wait := rebuildGap - s.now().Sub(snap.at); wait > 0 {
@@ -220,24 +272,24 @@ func (s *Server) current(ctx context.Context, since time.Time) (*reading, <-chan
 			}
 		}
 	}
-	s.refresh()
+	stats, members := s.look()
+	s.refresh(vs, s.now(), stats, members)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.snap, w.changed, nil
+	return vs.snap, vs.changed, nil
 }
 
-// refresh takes a new reading and wakes the waiters if the availability
-// differs. The caller holds watch.build.
-func (s *Server) refresh() {
-	now := s.now()
-	av := s.readAvailability(now)
+// refresh takes a new reading of the view and wakes its waiters if the
+// availability differs. The caller holds watch.build.
+func (s *Server) refresh(vs *viewState, now time.Time, stats map[string]sched.Stats, members []fleet.Member) {
+	av := s.readAvailability(now, stats, members, vs.view)
 	w := &s.watch
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.changed == nil {
-		w.changed = make(chan struct{})
+	if vs.changed == nil {
+		vs.changed = make(chan struct{})
 	}
-	prev := w.snap
+	prev := vs.snap
 	next := &reading{av: av, at: now, ended: map[string]time.Time{}}
 	if prev != nil {
 		maps.Copy(next.ended, prev.ended)
@@ -256,15 +308,16 @@ func (s *Server) refresh() {
 			}
 		}
 	}
-	w.snap = next
+	vs.snap = next
 	if prev != nil && reflect.DeepEqual(av, prev.av) {
 		return
 	}
-	close(w.changed)
-	w.changed = make(chan struct{})
+	close(vs.changed)
+	vs.changed = make(chan struct{})
 }
 
-// watchLoop keeps the reading fresh while anyone waits.
+// watchLoop keeps the readings of the views with waiters fresh, and forgets
+// views no one has waited in for longer than the grace window.
 func (s *Server) watchLoop(ctx context.Context) {
 	tick := time.NewTicker(publicEvery)
 	defer tick.Stop()
@@ -274,12 +327,24 @@ func (s *Server) watchLoop(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
+		now := s.now()
+		var open []*viewState
 		s.watch.mu.Lock()
-		open := s.watch.open
+		for k, vs := range s.watch.views {
+			switch {
+			case vs.open > 0:
+				open = append(open, vs)
+			case vs.snap == nil || now.Sub(vs.snap.at) > triggerGrace+publicEvery:
+				delete(s.watch.views, k)
+			}
+		}
 		s.watch.mu.Unlock()
-		if open > 0 {
+		if len(open) > 0 {
 			s.watch.build.Lock()
-			s.refresh()
+			stats, members := s.look()
+			for _, vs := range open {
+				s.refresh(vs, s.now(), stats, members)
+			}
 			s.watch.build.Unlock()
 		}
 	}
@@ -294,23 +359,72 @@ func (s *Server) waiters() int {
 	return 1000
 }
 
-// enter admits a waiter, unless too many are open.
-func (s *Server) enter() bool {
+// enter admits a waiter to a view, unless too many are open in all views.
+func (s *Server) enter(v view) (*viewState, bool) {
 	limit := s.waiters()
 	w := &s.watch
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.open >= limit {
-		return false
+		return nil, false
+	}
+	k := v.key(s.Config.Models)
+	vs := w.views[k]
+	if vs == nil {
+		if w.views == nil {
+			w.views = map[string]*viewState{}
+		}
+		vs = &viewState{view: v}
+		w.views[k] = vs
 	}
 	w.open++
-	return true
+	vs.open++
+	return vs, true
 }
 
-func (s *Server) leave() {
+func (s *Server) leave(vs *viewState) {
 	s.watch.mu.Lock()
 	s.watch.open--
+	vs.open--
 	s.watch.mu.Unlock()
+}
+
+// caller finds the view of whoever sent r, and when its token expires, if
+// ever. A request that presents no API token or key is anonymous, whatever
+// its headers say; one that presents a token or key is identified as the API
+// identifies it, and refused as the API would refuse it.
+func (s *Server) caller(r *http.Request) (view, time.Time, *auth.Error) {
+	bearer := false
+	if scheme, b, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
+		bearer = strings.TrimSpace(b) != ""
+	}
+	if s.Auth == nil || (!bearer && r.Header.Get("X-Api-Key") == "") {
+		return nil, time.Time{}, nil
+	}
+	c, err := s.Auth.Identify(r)
+	if err != nil {
+		var ae *auth.Error
+		if !errors.As(err, &ae) {
+			ae = &auth.Error{Status: http.StatusInternalServerError, Type: "api_error", Msg: "cannot identify the caller"}
+		}
+		if ae.Status >= 500 && s.Log != nil {
+			s.Log.Error("cannot identify a public waiter", "err", err)
+		}
+		return nil, time.Time{}, ae
+	}
+	var v view
+	for _, m := range s.Config.Models {
+		if !c.MayUse(m) {
+			continue
+		}
+		if a := c.Access(m); a != 0 {
+			if v == nil {
+				v = view{}
+			}
+			v[m.Name] = a
+		}
+	}
+	return v, c.Expires, nil
 }
 
 // serveModel routes /public/api/models/NAME/events and NAME/wait. A model
@@ -319,6 +433,11 @@ func (s *Server) serveModel(w http.ResponseWriter, r *http.Request) {
 	name, op, ok := cutLast(r.PathValue("path"), "/")
 	if !ok || (op != "events" && op != "wait") || s.waiters() == 0 {
 		http.NotFound(w, r)
+		return
+	}
+	v, expires, ae := s.caller(r)
+	if ae != nil {
+		writeJSON(w, ae.Status, map[string]any{"error": map[string]string{"message": ae.Msg, "type": ae.Type}})
 		return
 	}
 	m := s.Config.Model(name)
@@ -388,17 +507,28 @@ func (s *Server) serveModel(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if !s.enter() {
+	vs, ok := s.enter(v)
+	if !ok {
 		w.Header().Set("Retry-After", "30")
 		http.Error(w, "too many waiting", http.StatusServiceUnavailable)
 		return
 	}
-	defer s.leave()
+	defer s.leave(vs)
+	// Nothing outlasts the caller's token: a stream ends, and a wait times
+	// out, when it expires.
 	if op == "events" {
-		s.serveEvents(w, r, m.Name)
+		if !expires.IsZero() {
+			ctx, cancel := context.WithDeadline(r.Context(), expires)
+			defer cancel()
+			r = r.WithContext(ctx)
+		}
+		s.serveEvents(w, r, vs, m.Name)
 		return
 	}
-	s.serveWait(w, r, m.Name, timeout, needTrigger, fallback)
+	if !expires.IsZero() {
+		timeout = max(0, min(timeout, expires.Sub(s.now())))
+	}
+	s.serveWait(w, r, vs, m.Name, timeout, needTrigger, fallback)
 }
 
 func cutLast(s, sep string) (before, after string, ok bool) {
@@ -443,11 +573,11 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 // serveWait answers once the model is ready, or with fallback once one of its
 // fallbacks is; with triggered, also once it is not being brought up.
-func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string, timeout time.Duration, triggered, fallback bool) {
+func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, vs *viewState, model string, timeout time.Duration, triggered, fallback bool) {
 	ctx := r.Context()
 	// The first answer reflects everything that came before the request,
 	// such as the request that triggers the model.
-	rd, changed, err := s.current(ctx, s.now())
+	rd, changed, err := s.current(ctx, vs, s.now())
 	if err != nil {
 		return
 	}
@@ -492,11 +622,11 @@ func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string,
 			return
 		case <-grace:
 			grace = nil
-			if rd, changed, err = s.current(ctx, s.now()); err != nil {
+			if rd, changed, err = s.current(ctx, vs, s.now()); err != nil {
 				return
 			}
 		case <-changed:
-			if rd, changed, err = s.current(ctx, time.Time{}); err != nil {
+			if rd, changed, err = s.current(ctx, vs, time.Time{}); err != nil {
 				return
 			}
 		}
@@ -506,9 +636,9 @@ func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string,
 // serveEvents streams the model's availability: at once, then on each change,
 // with comments in between so that nothing on the way closes the connection.
 // The stream ends after streamMax; clients reconnect.
-func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, model string) {
+func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, vs *viewState, model string) {
 	ctx := r.Context()
-	rd, changed, err := s.current(ctx, s.now().Add(-publicEvery))
+	rd, changed, err := s.current(ctx, vs, s.now().Add(-publicEvery))
 	if err != nil {
 		return
 	}
@@ -556,7 +686,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, model strin
 				return
 			}
 		case <-changed:
-			if rd, changed, err = s.current(ctx, time.Time{}); err != nil || !event() {
+			if rd, changed, err = s.current(ctx, vs, time.Time{}); err != nil || !event() {
 				return
 			}
 		}

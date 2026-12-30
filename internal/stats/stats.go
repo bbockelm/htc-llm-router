@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bbockelm/htc-llm-router/internal/auth"
 	"github.com/bbockelm/htc-llm-router/internal/config"
 	"github.com/bbockelm/htc-llm-router/internal/fairshare"
 	"github.com/bbockelm/htc-llm-router/internal/fleet"
@@ -61,10 +62,13 @@ type Server struct {
 	// Triggered reports whether the scaler is bringing up a worker of a
 	// model on a deployment that counts says to count; nil is never.
 	Triggered func(model string, counts func(deployment string) bool) bool
-	Metrics   *metrics.Metrics
-	Store     *store.Store
-	Log       *slog.Logger
-	Started   time.Time
+	// Auth identifies public waiters that present an API token or key; nil
+	// treats every waiter as anonymous.
+	Auth    *auth.Authenticator
+	Metrics *metrics.Metrics
+	Store   *store.Store
+	Log     *slog.Logger
+	Started time.Time
 
 	mu           sync.Mutex
 	fine, coarse ring
