@@ -206,13 +206,16 @@ func (f *Fleet) Outlook(model string) sched.Outlook {
 		o.Deployments = map[string]sched.Outlook{}
 	}
 	deps := f.supply(m, time.Now())
+	counted := minimum(deps)
 	total, all := 0, 0
 	for _, s := range deps {
-		total += s.ready + s.pending - s.stuck
+		if counted(s) {
+			total += s.ready + s.pending - s.stuck
+		}
 		all += s.ready + s.pending
 	}
 	for _, s := range deps {
-		x := sched.Outlook{Pending: s.pending, Growable: !s.blocked && s.ready+s.pending < s.max && total < m.MaxWorkers}
+		x := sched.Outlook{Pending: s.pending, Growable: !s.blocked && s.ready+s.pending < s.max && (!counted(s) || total < m.MaxWorkers)}
 		o.Pending += x.Pending
 		o.Growable = o.Growable || x.Growable
 		if o.Deployments != nil {
@@ -952,19 +955,30 @@ func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deploymen
 func (f *Fleet) shrink(m *config.Model, ds []demand, deps []supply, inService []float64, ready []sched.WorkerStat, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	total, idle := 0, 0
+	index := func(dep string) int {
+		return slices.IndexFunc(deps, func(x supply) bool { return !x.fixed && x.name == dep })
+	}
+	// The model's maximum counts the workers of deployments counted, as in
+	// grow.
+	counted := minimum(deps)
+	total, over, idle := 0, 0, 0
 	for _, s := range deps {
 		if !s.fixed {
 			total += s.ready + s.pending
+		}
+		if counted(s) {
+			over += s.ready + s.pending
 			idle += s.idle
 		}
 	}
-	if total > m.MaxWorkers && total-idle >= m.MaxWorkers {
+	if over > m.MaxWorkers && over-idle >= m.MaxWorkers {
 		// A deployment that could not get a machine was passed over for another
 		// one, which did.
 		for _, w := range f.workers {
 			if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle {
-				f.retire(w, now, 0)
+				if at := index(w.Deployment); at < 0 || counted(deps[at]) {
+					f.retire(w, now, 0)
+				}
 			}
 		}
 		return
@@ -974,21 +988,11 @@ func (f *Fleet) shrink(m *config.Model, ds []demand, deps []supply, inService []
 	// to do, then the least reliable one, then the slowest one. A worker goes
 	// only if the load of the callers who may use it fits without it, and if
 	// MIN_WORKERS stays met.
-	index := func(dep string) int {
-		return slices.IndexFunc(deps, func(x supply) bool { return !x.fixed && x.name == dep })
-	}
-	base := minimum(deps)
-	low := 0
-	for _, s := range deps {
-		if base(s) {
-			low += s.ready + s.pending
-		}
-	}
 	aboveMin := func(at int) bool {
 		if at < 0 {
 			return total > m.MinWorkers
 		}
-		return !base(deps[at]) || low > m.MinWorkers
+		return !counted(deps[at]) || over > m.MinWorkers
 	}
 	// A worker is held while callers who may use it want the model: holdAt
 	// is when they last did.

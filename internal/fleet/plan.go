@@ -72,18 +72,21 @@ func required(c config.Scaling, d demand, capacity float64) float64 {
 
 // grow lists the deployments to add a worker to, in order of preference.
 //
-// The minimum is kept on open deployments if the model has any. Then each
+// The minimum and the maximum count the workers of open deployments if the
+// model has any, so a restricted deployment is bounded only by its own
+// maximum; it is kept on open deployments. Then each
 // demand is met from the capacity its callers may use, the callers who may use
 // the fewest deployments first; a demand that is short gets workers of the
 // first deployment its callers may use that can take one. So a restricted
 // deployment grows only for the callers it allows.
 func grow(c config.Scaling, minWorkers, maxWorkers int, ds []demand, deps []supply) []string {
 	deps = slices.Clone(deps)
+	counted := minimum(deps)
 	total := 0
 	free := make([]float64, len(deps))
 	for i, s := range deps {
 		free[i] = float64(s.workers()) * s.speed
-		if !s.fixed {
+		if counted(s) {
 			total += s.workers()
 		}
 	}
@@ -94,10 +97,7 @@ func grow(c config.Scaling, minWorkers, maxWorkers int, ds []demand, deps []supp
 	}
 	var add []string
 	more := func(ok func(supply) bool) int {
-		if total >= maxWorkers {
-			return -1
-		}
-		i := pick(c, deps, ok)
+		i := pick(c, deps, func(s supply) bool { return ok(s) && (!counted(s) || total < maxWorkers) })
 		if i < 0 {
 			return -1
 		}
@@ -105,24 +105,18 @@ func grow(c config.Scaling, minWorkers, maxWorkers int, ds []demand, deps []supp
 		add = append(add, s.name)
 		s.pending++
 		s.idle++
-		total++
+		if counted(*s) {
+			total++
+		}
 		return i
 	}
 
-	base := minimum(deps)
-	low := 0
-	for _, s := range deps {
-		if base(s) {
-			low += s.workers()
-		}
-	}
-	for low < minWorkers {
-		i := more(base)
+	for total < minWorkers {
+		i := more(counted)
 		if i < 0 {
 			break
 		}
 		free[i] += deps[i].speed
-		low++
 	}
 
 	for j, d := range ds {
@@ -209,9 +203,9 @@ func take(free []float64, deps []supply, d demand, need float64) float64 {
 	return got
 }
 
-// minimum reports whether a deployment's workers count toward MIN_WORKERS:
-// those of the open deployments with jobs, or of every deployment with jobs if
-// the model has no open one.
+// minimum reports whether a deployment's workers count toward the model's
+// MIN_WORKERS and MAX_WORKERS: those of the open deployments with jobs, or of
+// every deployment with jobs if the model has no open one.
 func minimum(deps []supply) func(supply) bool {
 	open := func(s supply) bool { return !s.fixed && s.only == 0 }
 	if !slices.ContainsFunc(deps, open) {
