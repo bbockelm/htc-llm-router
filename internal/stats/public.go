@@ -50,9 +50,12 @@ type PublicModel struct {
 	ContextLength *int     `json:"context_length"`
 	GPUs          []string `json:"gpus"`
 	// State is ready, starting, asleep or unavailable.
-	State          string `json:"state"`
-	CopiesReady    int    `json:"copies_ready"`
-	CopiesStarting int    `json:"copies_starting"`
+	State string `json:"state"`
+	// Triggered and Fallback are as for those waiting for the model.
+	Triggered      bool            `json:"triggered"`
+	Fallback       *PublicFallback `json:"fallback"`
+	CopiesReady    int             `json:"copies_ready"`
+	CopiesStarting int             `json:"copies_starting"`
 	// StartsIn is, while starting, the time until the first copy should be
 	// ready. When WaitingForGPU, that copy has no GPU yet and StartsIn is the
 	// time it takes once it has one.
@@ -104,6 +107,7 @@ var publicFiles = map[string]string{
 // else is served under that prefix.
 func (s *Server) RegisterPublic(mux *http.ServeMux) {
 	mux.Handle("GET /public/api/status", secure(http.HandlerFunc(s.servePublic)))
+	mux.Handle("GET /public/api/models/{path...}", secure(http.HandlerFunc(s.serveModel)))
 	mux.Handle("GET /public/{file...}", secure(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name, ok := publicFiles[r.PathValue("file")]
 		if !ok {
@@ -195,6 +199,7 @@ func (s *Server) BuildPublic(ctx context.Context, now time.Time) (*PublicStatus,
 		}
 	}
 
+	av := s.availability(now, stats, members)
 	out := &PublicStatus{GeneratedAt: now, Models: []PublicModel{}}
 	for _, m := range s.Config.Models {
 		st := stats[m.Name]
@@ -208,23 +213,11 @@ func (s *Server) BuildPublic(ctx context.Context, now time.Time) (*PublicStatus,
 			v := s.Book.ForDeployment(m.Name, d.Name).StartupSeconds
 			pm.Startup = &v
 		}
-		shown := publicDeployment(m)
+		a := av[m.Name]
+		pm.State, pm.Triggered, pm.Fallback = a.State, a.Triggered, a.Fallback
+		pm.CopiesReady, pm.CopiesStarting, pm.StartsIn, pm.WaitingForGPU = a.CopiesReady, a.CopiesStarting, a.StartsIn, a.WaitingForGPU
 		for _, w := range st.Workers {
 			pm.Running += w.Inflight
-			if w.State == sched.Ready.String() && shown(w.Key.Deployment) {
-				pm.CopiesReady++
-			}
-		}
-		var starting []fleet.Member
-		for _, w := range members {
-			if w.Model == m.Name && w.Pending() && shown(w.Deployment) {
-				starting = append(starting, w)
-			}
-		}
-		pm.CopiesStarting = len(starting)
-		pm.State, pm.StartsIn, pm.WaitingForGPU = classify(now, pm.CopiesReady, starting, s.usualStartup)
-		if pm.State == stateAsleep && !m.RunsJobs() {
-			pm.State = stateUnavailable
 		}
 		for i := range windows {
 			t := totals(cur.models[m.Name], bases[i], m.Name, spent[i][m.Name], spentSince[i])

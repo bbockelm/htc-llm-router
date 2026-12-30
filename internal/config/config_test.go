@@ -342,3 +342,20 @@ LLM_DEPLOYMENT_lab_ALLOWED_USERS = alice
 		t.Errorf("%v %q", err, c.Warnings)
 	}
 }
+
+// LLM_ROUTER_PUBLIC_WAITERS defaults to 1000, and 0 is kept: it turns waiting
+// off.
+func TestPublicWaiters(t *testing.T) {
+	for extra, want := range map[string]int{"": 1000, "LLM_ROUTER_PUBLIC_WAITERS = 0\n": 0, "LLM_ROUTER_PUBLIC_WAITERS = 5\n": 5} {
+		c, err := load(t, small+extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *c.API.PublicWaiters != want {
+			t.Errorf("%q: %d", extra, *c.API.PublicWaiters)
+		}
+	}
+	if _, err := load(t, small+"LLM_ROUTER_PUBLIC_WAITERS = -1\n"); err == nil {
+		t.Error("-1 accepted")
+	}
+}

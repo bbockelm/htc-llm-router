@@ -162,7 +162,7 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 	admin.Handle("GET /metrics", promhttp.HandlerFor(met.Registry, promhttp.HandlerOpts{}))
 	admin.HandleFunc("GET /status", srv.Status)
 	srv.RegisterAdmin(admin)
-	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook,
+	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook, Triggered: fl.Triggered,
 		Metrics: met, Store: st, Log: log, Started: srv.Started}
 	ui.Register(admin)
 	ui.RegisterPublic(admin)

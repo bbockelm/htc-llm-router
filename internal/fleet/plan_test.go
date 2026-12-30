@@ -180,3 +180,51 @@ func TestGrowFillsOpenThenLab(t *testing.T) {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
+
+// A model is triggered when a job is on its way or the scaler would start
+// one for anyone, a deployment in backoff included, on a deployment counted.
+func TestTriggered(t *testing.T) {
+	spark := supply{name: "spark", max: 2, speed: 1}
+	lab := supply{name: "lab", only: 1, max: 2, speed: 1}
+	with := func(s supply, f func(*supply)) supply { f(&s); return s }
+	one := func(d demand) []demand { return []demand{d} }
+	openOnly := func(name string) bool { return name != "lab" }
+	for _, x := range []struct {
+		name     string
+		min, max int
+		ds       []demand
+		deps     []supply
+		counts   func(string) bool
+		want     bool
+	}{
+		{"cold", 0, 2, nil, []supply{spark}, nil, false},
+		{"queued request", 0, 2, one(demand{interactiveCount: 1, interactiveQueue: 1}), []supply{spark}, nil, true},
+		{"queued batch request", 0, 2, one(demand{batchCount: 1, batchQueue: 1}), []supply{spark}, nil, true},
+		{"recent requests", 0, 2, one(demand{interactiveRate: 0.1}), []supply{spark}, nil, true},
+		{"request given to a fallback", 0, 2, one(demand{wanted: true}), []supply{spark}, nil, true},
+		{"warm lease", 0, 2, one(demand{leased: true}), []supply{spark}, nil, true},
+		{"warm lease on a ready worker", 0, 2, one(demand{leased: true}), []supply{with(spark, func(s *supply) { s.ready = 1 })}, nil, false},
+		{"MIN_WORKERS", 1, 2, nil, []supply{spark}, nil, true},
+		{"job waiting for a GPU", 0, 2, nil, []supply{with(spark, func(s *supply) { s.pending, s.idle = 1, 1 })}, nil, true},
+		{"job loading", 0, 2, nil, []supply{with(spark, func(s *supply) { s.pending = 1 })}, nil, true},
+		{"deployment in backoff", 0, 2, one(demand{interactiveCount: 1}), []supply{with(spark, func(s *supply) { s.blocked, s.backoff = true, true })}, nil, true},
+		{"backoff with nothing to do", 0, 2, nil, []supply{with(spark, func(s *supply) { s.blocked, s.backoff = true, true })}, nil, false},
+		{"ready and enough", 1, 2, nil, []supply{with(spark, func(s *supply) { s.ready = 1 })}, nil, false},
+		{"no deployment may run", 0, 2, one(demand{interactiveCount: 1}), []supply{{name: "off", speed: 1}}, nil, false},
+		{"fixed addresses only", 0, 2, one(demand{interactiveCount: 1}), nil, nil, false},
+		{"MAX_WORKERS 0", 1, 0, one(demand{interactiveCount: 1}), []supply{spark}, nil, false},
+		{"allowed callers queued for a restricted deployment", 0, 2, []demand{{}, {access: 1, interactiveCount: 1}}, []supply{lab}, nil, true},
+		{"allowed callers' lease on a restricted deployment", 0, 2, one(demand{access: 1, leased: true}), []supply{lab}, nil, true},
+		{"callers the restricted deployment refuses", 0, 2, one(demand{access: 2, interactiveCount: 1}), []supply{lab}, nil, false},
+		{"restricted deployment not counted", 0, 2, one(demand{access: 1, interactiveCount: 1}), []supply{lab, spark}, openOnly, false},
+		{"job on a deployment not counted", 0, 2, nil, []supply{with(lab, func(s *supply) { s.pending = 1 }), spark}, openOnly, false},
+		{"open deployment counted", 0, 2, one(demand{interactiveCount: 1}), []supply{lab, spark}, openOnly, true},
+		{"restricted deployment in backoff, open one counted", 0, 2, one(demand{access: 1, interactiveCount: 1}), []supply{with(lab, func(s *supply) { s.blocked, s.backoff = true, true }), spark}, openOnly, true},
+		{"restricted deployment stuck, open one counted", 0, 2, one(demand{access: 1, interactiveCount: 1}), []supply{with(lab, func(s *supply) { s.pending, s.idle, s.stuck, s.blocked = 1, 1, 1, true }), spark}, openOnly, true},
+		{"open deployment in backoff, restricted one counted", 0, 2, one(demand{access: 1, interactiveCount: 1}), []supply{with(spark, func(s *supply) { s.blocked, s.backoff = true, true }), lab}, func(d string) bool { return d == "lab" }, true},
+	} {
+		if got := triggered(scaling, x.min, x.max, x.ds, x.deps, x.counts); got != x.want {
+			t.Errorf("%s: got %v, want %v", x.name, got, x.want)
+		}
+	}
+}

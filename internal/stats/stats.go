@@ -58,10 +58,13 @@ type Server struct {
 	Ledgers fairshare.Ledgers
 	Members func() []fleet.Member
 	Outlook func(model string) sched.Outlook
-	Metrics *metrics.Metrics
-	Store   *store.Store
-	Log     *slog.Logger
-	Started time.Time
+	// Triggered reports whether the scaler is bringing up a worker of a
+	// model on a deployment that counts says to count; nil is never.
+	Triggered func(model string, counts func(deployment string) bool) bool
+	Metrics   *metrics.Metrics
+	Store     *store.Store
+	Log       *slog.Logger
+	Started   time.Time
 
 	mu           sync.Mutex
 	fine, coarse ring
@@ -70,6 +73,9 @@ type Server struct {
 	pubMu sync.Mutex
 	pub   publicCache
 	clock func() time.Time
+
+	// What those waiting for models are told.
+	watch watcher
 }
 
 // Register adds the page, its files and its data to an admin mux.
@@ -97,6 +103,9 @@ func secure(h http.Handler) http.Handler {
 
 // Run samples until ctx ends.
 func (s *Server) Run(ctx context.Context) {
+	var watching sync.WaitGroup
+	defer watching.Wait()
+	watching.Go(func() { s.watchLoop(ctx) })
 	tick := time.NewTicker(sampleEvery)
 	defer tick.Stop()
 	var recorded time.Time
