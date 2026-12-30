@@ -5,28 +5,32 @@ import (
 	"testing"
 )
 
-func TestListen(t *testing.T) {
+func TestCheck(t *testing.T) {
 	for _, tc := range []struct {
 		command []string
 		env     map[string]string
-		want    string
 		err     error
 	}{
-		{command: []string{"llama-server", "--host", "{{.Socket}}"}, want: Socket},
-		{command: []string{"vllm", "serve", "--uds", "{{ $.Socket }}"}, want: Socket},
-		{command: []string{"llama-server", "--port", "{{.Port}}"}, want: Port},
-		{command: []string{"sh", "-c", "exec engine --port {{if .Slots}}{{.Port}}{{end}}"}, want: Port},
-		{command: []string{"engine"}, env: map[string]string{"LISTEN": "unix:{{.Socket}}"}, want: Socket},
-		{command: []string{"engine", "{{.Model}}"}, want: ""},
-		{command: []string{"engine", "--host", "{{.Socket}}", "--port", "{{.Port}}"}, err: ErrBoth},
-		{command: []string{"engine", "--host", "{{.Socket}}"}, env: map[string]string{"PORT": "{{.Port}}"}, err: ErrBoth},
+		{command: []string{"llama-server", "--host", "{{.Socket}}"}},
+		{command: []string{"vllm", "serve", "--uds", "{{ $.Socket }}"}},
+		{command: []string{"engine"}, env: map[string]string{"LISTEN": "unix:{{.Socket}}"}},
+		{command: []string{"engine", "{{.Model}}"}},
+		{command: []string{"llama-server", "--port", "{{.Port}}"}, err: ErrPort},
+		{command: []string{"sh", "-c", "exec engine --port {{if .Slots}}{{$.Port}}{{end}}"}, err: ErrPort},
+		{command: []string{"engine", "--host", "{{.Socket}}"}, env: map[string]string{"PORT": "{{.Port}}"}, err: ErrPort},
 	} {
-		got, err := Listen(tc.command, tc.env)
-		if got != tc.want || !errors.Is(err, tc.err) {
-			t.Errorf("%q %q: got %q, %v; want %q, %v", tc.command, tc.env, got, err, tc.want, tc.err)
+		if err := Check(tc.command, tc.env); !errors.Is(err, tc.err) {
+			t.Errorf("%q %q: got %v, want %v", tc.command, tc.env, err, tc.err)
 		}
 	}
-	if _, err := Listen([]string{"engine", "{{.Socket"}, nil); err == nil {
+	if err := Check([]string{"engine", "{{.Socket"}, nil); err == nil {
 		t.Error("a bad template was accepted")
+	}
+}
+
+func TestUses(t *testing.T) {
+	uses, err := Uses("{{.Model}} {{with .Slots}}{{$.Socket}}{{end}}")
+	if err != nil || !uses["Model"] || !uses["Slots"] || !uses["Socket"] || len(uses) != 3 {
+		t.Errorf("%v %v", uses, err)
 	}
 }

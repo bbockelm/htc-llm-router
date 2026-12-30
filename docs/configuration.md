@@ -244,9 +244,8 @@ LLM_DEPLOYMENT_mac_ENGINE_COMMAND = llama-server -m {{.ModelPath}} --alias {{.Mo
     --host {{.Socket}} -np {{.Slots}} -c {{.TotalContext}}
 ```
 
-`{{.Port}}`, a loopback port the worker picks, is deprecated in favor of
-`{{.Socket}}` and will be removed in a later release. A worker whose command
-uses it logs a warning, and so does `-check`. A command cannot use both.
+`{{.Port}}` was removed in favor of `{{.Socket}}`: a command that uses it is
+refused.
 
 ### Restricted deployments
 

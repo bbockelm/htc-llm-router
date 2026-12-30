@@ -276,7 +276,7 @@ type Engine struct {
 	// Command is split like the submit command arguments: whitespace
 	// separates words, single quotes group them. Each word is a template:
 	// {{.Model}}, {{.ModelPath}}, {{.Socket}}, {{.Slots}}, {{.ContextLength}},
-	// {{.TotalContext}}, and the deprecated {{.Port}}.
+	// {{.TotalContext}}.
 	Command Args `knob:"COMMAND"`
 	// Env is NAME=value words, split like Command.
 	Env    Pairs  `knob:"ENV"`
@@ -579,7 +579,7 @@ func (c *Config) validate() error {
 			}
 			if len(d.Engine.Command) == 0 {
 				bad("%s_ENGINE_COMMAND is empty", where)
-			} else if _, err := enginecmd.Listen(d.Engine.Command, d.Engine.Env); err != nil {
+			} else if err := enginecmd.Check(d.Engine.Command, d.Engine.Env); err != nil {
 				bad("%s_ENGINE_COMMAND: %v", where, err)
 			}
 			if d.MaxWorkers < 1 {
@@ -645,10 +645,6 @@ func (c *Config) warnings() []string {
 			out = append(out, fmt.Sprintf("model %s: every deployment is restricted; requests from anyone else are refused", m.Tag))
 		}
 		for _, d := range m.Deployments {
-			if listen, _ := enginecmd.Listen(d.Engine.Command, d.Engine.Env); listen == enginecmd.Port && !d.Fixed() {
-				out = append(out, fmt.Sprintf("LLM_DEPLOYMENT_%s_%s_ENGINE_COMMAND uses {{.Port}}, which is deprecated and will be removed; use {{.Socket}}",
-					m.Tag, d.Name))
-			}
 			if u := c.API.DefaultUser; u != "" && slices.Contains(d.AllowedUsers, u) {
 				out = append(out, fmt.Sprintf("LLM_DEPLOYMENT_%s_%s_ALLOWED_USERS lists LLM_ROUTER_DEFAULT_USER %s, so requests without a user may use it",
 					m.Tag, d.Name, u))
