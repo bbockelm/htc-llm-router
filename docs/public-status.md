@@ -110,12 +110,14 @@ The answer is the model's state, as in an event, with:
 |---|---|---|
 | 200 | `ready` | The model has a copy ready. With `accept=fallback` this wins over a ready fallback |
 | 200 | `fallback` | With `accept=fallback`: the model has no copy ready, and `serving`, the first of its ready fallbacks, would answer an interactive request after `fallback.after_seconds` |
+| 200 | `timeout` | The timeout passed first. Ask again |
 | 409 | `not_triggered` | With `if=triggered`: the model is not ready, and nothing is bringing it up |
 | 409 | `trigger_ended` | With `if=triggered`: the model stopped being triggered for 30 seconds without becoming ready |
-| 408 | `timeout` | Ask again |
 | 404 | | No model by that name, or `LLM_ROUTER_PUBLIC_WAITERS` is 0 |
 | 503 | | `LLM_ROUTER_PUBLIC_WAITERS` streams and waits are open. Try again after `Retry-After` |
 | 400 | | A parameter is given twice, or has a value not listed above |
+
+A 200 means ready only with `outcome` `ready` or `fallback`; check it.
 
 Start the model before waiting with `if=triggered`. A wait that begins first
 finds it not triggered and answers `not_triggered`. A wait sees everything that
@@ -181,13 +183,14 @@ bringing it up:
 # being started, 2 if there is no such model.
 base=$1 model=$2
 while :; do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 90 \
+    out=$(curl -s -w '\n%{http_code}' --max-time 90 \
         "$base/public/api/models/$model/wait?if=triggered")
-    case $code in
-    200) exit 0 ;;
-    409) exit 1 ;;
-    404) exit 2 ;;
-    *) sleep 10 ;; # timeout, too many waiting, or a network error
+    case $out in
+    *'"outcome":"timeout"'*) ;; # ask again
+    *200) exit 0 ;;
+    *409) exit 1 ;;
+    *404) exit 2 ;;
+    *) sleep 10 ;; # too many waiting, or a network error
     esac
 done
 ```

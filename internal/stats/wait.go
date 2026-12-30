@@ -482,7 +482,7 @@ func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string,
 		case <-ctx.Done():
 			return
 		case <-deadline.C:
-			writeJSON(w, http.StatusRequestTimeout, WaitResult{Outcome: outcomeTimeout, Availability: a})
+			writeJSON(w, http.StatusOK, WaitResult{Outcome: outcomeTimeout, Availability: a})
 			return
 		case <-grace:
 			grace = nil

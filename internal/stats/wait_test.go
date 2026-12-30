@@ -218,7 +218,7 @@ func TestWaitNotTriggered(t *testing.T) {
 		c := f.wait(t.Context(), bigWait+"?timeout=5")
 		pending(t, c)
 		time.Sleep(5 * time.Second)
-		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
 	})
 }
 
@@ -232,7 +232,7 @@ func TestWaitSeesTheTriggerBeforeIt(t *testing.T) {
 		f.setTriggered("org/big", true)
 		c := f.wait(t.Context(), bigWait+"?if=triggered&timeout=1")
 		time.Sleep(time.Second)
-		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
 	})
 }
 
@@ -274,7 +274,7 @@ func TestWaitTimeoutIsCapped(t *testing.T) {
 		time.Sleep(20*time.Second - time.Millisecond)
 		pending(t, c)
 		time.Sleep(time.Millisecond)
-		r := check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		r := check(t, answered(t, c), http.StatusOK, "timeout", "")
 		if r.State != "starting" || !r.Triggered || !r.WaitingForGPU || r.StartsIn == nil || *r.StartsIn != 600 {
 			t.Errorf("%+v", r)
 		}
@@ -290,7 +290,7 @@ func TestWaitHugeTimeout(t *testing.T) {
 		time.Sleep(20*time.Second - time.Millisecond)
 		pending(t, c)
 		time.Sleep(time.Millisecond)
-		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
 	})
 }
 
@@ -306,7 +306,7 @@ func TestWaitGraceSurvivesARewait(t *testing.T) {
 		time.Sleep(5 * time.Second)
 		f.cold() // seen untriggered at the reading at 10 s
 		time.Sleep(15 * time.Second)
-		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
 
 		c = f.wait(t.Context(), bigWait+"?if=triggered&timeout=40")
 		pending(t, c)
@@ -377,7 +377,7 @@ func TestWaitFallback(t *testing.T) {
 		}
 		c := f.wait(t.Context(), bigWait+"?timeout=5")
 		time.Sleep(5 * time.Second)
-		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
 
 		r = check(t, answered(t, f.wait(t.Context(), bigWait+"?accept=fallback&if=triggered")), 200, "fallback", "small")
 		if r.Model != "org/big" || r.State != "asleep" {
@@ -586,8 +586,8 @@ func TestEventsLimits(t *testing.T) {
 			}
 		}
 		time.Sleep(30 * time.Second)
-		check(t, answered(t, b), http.StatusRequestTimeout, "timeout", "")
-		check(t, answered(t, f.wait(t.Context(), bigWait+"?timeout=0")), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, b), http.StatusOK, "timeout", "")
+		check(t, answered(t, f.wait(t.Context(), bigWait+"?timeout=0")), http.StatusOK, "timeout", "")
 
 		time.Sleep(time.Hour - 30*time.Second - time.Millisecond)
 		synctest.Wait()
@@ -732,7 +732,7 @@ func TestWaitRestricted(t *testing.T) {
 		f.triggerVia("mixed", "lab")
 		c := f.wait(t.Context(), privateWait+"?if=triggered&timeout=1")
 		time.Sleep(time.Second)
-		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
 		rec := answered(t, f.wait(t.Context(), mixedWait+"?if=triggered"))
 		noAlice(rec)
 		check(t, rec, http.StatusConflict, "not_triggered", "")
@@ -740,7 +740,7 @@ func TestWaitRestricted(t *testing.T) {
 		time.Sleep(publicEvery)
 		c = f.wait(t.Context(), mixedWait+"?if=triggered&timeout=1")
 		time.Sleep(time.Second)
-		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
 
 		// A lab copy readies the model with only a lab, and nothing else.
 		f.readyOn("private", "lab")
@@ -749,13 +749,13 @@ func TestWaitRestricted(t *testing.T) {
 		rec = answered(t, f.wait(t.Context(), privateWait))
 		noAlice(rec)
 		check(t, rec, 200, "ready", "private")
-		r := check(t, answered(t, f.wait(t.Context(), mixedWait+"?timeout=0")), http.StatusRequestTimeout, "timeout", "")
+		r := check(t, answered(t, f.wait(t.Context(), mixedWait+"?timeout=0")), http.StatusOK, "timeout", "")
 		if r.State == "ready" || r.CopiesReady != 0 {
 			t.Errorf("mixed with a lab copy: %+v", r)
 		}
 		c = f.wait(t.Context(), bigWait+"?accept=fallback&timeout=1")
 		time.Sleep(time.Second)
-		r = check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+		r = check(t, answered(t, c), http.StatusOK, "timeout", "")
 		if fb := r.Fallback; fb == nil || len(fb.Ready) != 0 || fb.Active {
 			t.Errorf("fallbacks with lab copies only: %+v", fb)
 		}
