@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -166,5 +167,23 @@ func TestFleetTriggeredCountsDeployments(t *testing.T) {
 		if got := f.Triggered("m", open); got != c.counted {
 			t.Errorf("%s, open deployments, job on its way: triggered %v", c.user, got)
 		}
+	}
+}
+
+// With the lab in backoff, a lab caller's lease starts the open deployment,
+// and Triggered says so before the scaler runs.
+func TestFleetTriggeredAgreesWithBackoff(t *testing.T) {
+	open := func(d string) bool { return d != "lab" }
+	f, p := newRestrictedFleet(t)
+	f.mu.Lock()
+	f.deps["m/lab"] = &depState{failures: 1, until: time.Now().Add(time.Hour)}
+	f.mu.Unlock()
+	mustWarm(t, f, WarmLease{Model: "m", User: "alice", Vouched: true, Until: time.Now().Add(time.Minute)})
+	if !f.Triggered("m", open) {
+		t.Error("not triggered on the open deployment")
+	}
+	f.scale(t.Context(), f.cfg.Model("m"))
+	if !slices.Equal(p.deployments, []string{"d"}) {
+		t.Errorf("submitted to %v", p.deployments)
 	}
 }

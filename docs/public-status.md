@@ -98,6 +98,8 @@ timeout. Parameters:
 | `if=triggered` | Return at once if the model is not ready and not triggered, and later if it stops being triggered without becoming ready. Without it the wait lasts until the model is ready or the timeout passes, whatever is happening |
 | `accept=fallback` | A ready fallback is as good as the model. Without it only the model itself counts |
 
+Each parameter may be given once.
+
 The answer is the model's state, as in an event, with:
 
 - `outcome`: `ready`, `fallback`, `not_triggered`, `trigger_ended` or
@@ -111,13 +113,17 @@ The answer is the model's state, as in an event, with:
 | 409 | `not_triggered` | With `if=triggered`: the model is not ready, and nothing is bringing it up |
 | 409 | `trigger_ended` | With `if=triggered`: the model stopped being triggered for 30 seconds without becoming ready |
 | 408 | `timeout` | Ask again |
-| 404 | | No model by that name |
+| 404 | | No model by that name, or `LLM_ROUTER_PUBLIC_WAITERS` is 0 |
 | 503 | | `LLM_ROUTER_PUBLIC_WAITERS` streams and waits are open. Try again after `Retry-After` |
-| 400 | | A parameter has a value not listed above |
+| 400 | | A parameter is given twice, or has a value not listed above |
 
 Start the model before waiting with `if=triggered`. A wait that begins first
 finds it not triggered and answers `not_triggered`. A wait sees everything that
 reached the router before it did.
+
+`LLM_ROUTER_PUBLIC_WAITERS` is one limit for the whole router, with no share
+per client: one client can hold every place. Rate-limit `/public/api/models/`
+at the ingress. Setting it to 0 turns both endpoints off; they answer 404.
 
 While anyone waits, the router looks for changes every 10 seconds, so an
 event or a wait may come up to 10 seconds after the change.
@@ -144,7 +150,10 @@ addresses is never triggered.
 The router's arrival rate decays over minutes, so a model stays triggered for a
 while after its last request, as long as the router would still start a copy.
 `trigger_ended` comes only after the model has been untriggered for 30
-seconds, so that a job that leaves and is replaced does not end the wait.
+seconds, so that a job that leaves and is replaced does not end the wait. The
+30 seconds belong to the model, not to one wait: a wait asked again after a
+`timeout` within them carries on in them, and answers `trigger_ended` when
+they end. A wait asked after them answers `not_triggered`.
 
 ### Fallbacks
 

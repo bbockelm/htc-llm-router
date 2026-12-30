@@ -281,6 +281,58 @@ func TestWaitTimeoutIsCapped(t *testing.T) {
 	})
 }
 
+// A timeout too large to count in nanoseconds is the longest wait.
+func TestWaitHugeTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newWaitFixture(t, config.API{PublicWaitTimeout: config.Duration(20 * time.Second)})
+		f.starting()
+		c := f.wait(t.Context(), bigWait+"?timeout=1e10")
+		time.Sleep(20*time.Second - time.Millisecond)
+		pending(t, c)
+		time.Sleep(time.Millisecond)
+		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+	})
+}
+
+// The grace window belongs to the model, not to one wait: a wait that times
+// out during it, asked again, carries on in it, and the window ends as it
+// would have.
+func TestWaitGraceSurvivesARewait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newWaitFixture(t, config.API{})
+		f.starting()
+		c := f.wait(t.Context(), bigWait+"?if=triggered&timeout=20")
+		pending(t, c)
+		time.Sleep(5 * time.Second)
+		f.cold() // seen untriggered at the reading at 10 s
+		time.Sleep(15 * time.Second)
+		check(t, answered(t, c), http.StatusRequestTimeout, "timeout", "")
+
+		c = f.wait(t.Context(), bigWait+"?if=triggered&timeout=40")
+		pending(t, c)
+		time.Sleep(20*time.Second - time.Millisecond)
+		pending(t, c)
+		time.Sleep(time.Millisecond)
+		check(t, answered(t, c), http.StatusConflict, "trigger_ended", "")
+
+		// After the window, at once.
+		check(t, answered(t, f.wait(t.Context(), bigWait+"?if=triggered")), http.StatusConflict, "not_triggered", "")
+	})
+}
+
+// LLM_ROUTER_PUBLIC_WAITERS = 0 turns both endpoints off.
+func TestWaitTurnedOff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newWaitFixture(t, config.API{PublicWaiters: new(0)})
+		f.ready("org/big")
+		for _, path := range []string{bigWait, "/public/api/models/org/big/events"} {
+			if rec := answered(t, f.wait(t.Context(), path)); rec.Code != http.StatusNotFound {
+				t.Errorf("%s: status %d: %s", path, rec.Code, rec.Body)
+			}
+		}
+	})
+}
+
 func TestWaitBadRequests(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newWaitFixture(t, config.API{})
@@ -299,6 +351,10 @@ func TestWaitBadRequests(t *testing.T) {
 			"/public/api/models/org/big/events/more":  404,
 			"/public/api/models/org/big/../big/wait":  307,
 			"/public/api/models/org%2Fbig/wait?if=no": 400,
+			bigWait + "?if=triggered&if=triggered":    400,
+			bigWait + "?accept=model&accept=fallback": 400,
+			bigWait + "?timeout=1&timeout=2":          400,
+			bigWait + "?if=":                          400,
 		} {
 			rec := answered(t, f.wait(t.Context(), path))
 			if rec.Code != code {
@@ -362,13 +418,16 @@ func TestWaitModelReadyWithFallback(t *testing.T) {
 	})
 }
 
-// A ready fallback answers accept=fallback whether or not the model is
-// triggered, and the trigger ending does not end such a wait while it is.
+// A ready fallback answers accept=fallback&if=triggered whether or not the
+// model is triggered.
 func TestWaitFallbackIgnoresTrigger(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newWaitFixture(t, config.API{})
 		f.ready("small")
 		f.setTriggered("org/big", true)
+		check(t, answered(t, f.wait(t.Context(), bigWait+"?accept=fallback&if=triggered")), 200, "fallback", "small")
+		f.setTriggered("org/big", false)
+		time.Sleep(time.Second)
 		check(t, answered(t, f.wait(t.Context(), bigWait+"?accept=fallback&if=triggered")), 200, "fallback", "small")
 	})
 }
@@ -516,7 +575,7 @@ func TestEvents(t *testing.T) {
 // are turned away.
 func TestEventsLimits(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newWaitFixture(t, config.API{PublicWaiters: 2, PublicStreamMax: config.Duration(time.Hour), Keepalive: config.Duration(10 * time.Minute)})
+		f := newWaitFixture(t, config.API{PublicWaiters: new(2), PublicStreamMax: config.Duration(time.Hour), Keepalive: config.Duration(10 * time.Minute)})
 		a := f.stream("/public/api/models/org/big/events")
 		b := f.wait(t.Context(), bigWait+"?timeout=30")
 		synctest.Wait()

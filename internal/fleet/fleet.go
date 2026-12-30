@@ -263,7 +263,8 @@ func (f *Fleet) supply(m *config.Model, now time.Time) []supply {
 			}
 		}
 		ds := f.deps[m.Name+"/"+d.Name]
-		s.blocked = s.stuck > 0 || (ds != nil && now.Before(ds.until))
+		s.backoff = ds != nil && now.Before(ds.until)
+		s.blocked = s.stuck > 0 || s.backoff
 		out = append(out, s)
 	}
 	return out

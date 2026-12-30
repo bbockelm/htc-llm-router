@@ -46,6 +46,9 @@ type supply struct {
 	// blocked deployments get no new jobs: their last ones failed, or have
 	// been waiting for a machine for a long time.
 	blocked bool
+	// backoff says the deployment is blocked because its last jobs failed,
+	// until a backoff ends.
+	backoff bool
 }
 
 // workers counts the workers that can be counted on.
@@ -270,20 +273,21 @@ func jobs(d demand, deps []supply) int {
 
 // triggered reports whether the scaler is bringing up a worker on a deployment
 // that counts says to count: a job is on its way there, or grow would add one
-// there for any of the demands. A deployment held back after a failure counts
-// as open, since the scaler tries it again once the backoff ends. A nil counts
-// counts every deployment.
+// there for any of the demands, now or once the deployments in backoff may
+// have jobs again. A nil counts counts every deployment.
 func triggered(c config.Scaling, minWorkers, maxWorkers int, ds []demand, deps []supply, counts func(deployment string) bool) bool {
 	if counts == nil {
 		counts = func(string) bool { return true }
 	}
-	open := make([]supply, len(deps))
+	cleared := make([]supply, len(deps))
 	for i, s := range deps {
 		if !s.fixed && s.pending > 0 && counts(s.name) {
 			return true
 		}
-		s.blocked = false
-		open[i] = s
+		s.backoff = false
+		s.blocked = s.stuck > 0
+		cleared[i] = s
 	}
-	return slices.ContainsFunc(grow(c, minWorkers, maxWorkers, ds, open), counts)
+	return slices.ContainsFunc(grow(c, minWorkers, maxWorkers, ds, deps), counts) ||
+		slices.ContainsFunc(grow(c, minWorkers, maxWorkers, ds, cleared), counts)
 }

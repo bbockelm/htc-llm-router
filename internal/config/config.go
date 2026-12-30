@@ -90,7 +90,8 @@ type API struct {
 	// UserMetrics publishes per-user series.
 	UserMetrics *bool `knob:"USER_METRICS"`
 	// PublicWaiters bounds the public event streams and waits open at once.
-	PublicWaiters int `knob:"PUBLIC_WAITERS"`
+	// Zero turns them off.
+	PublicWaiters *int `knob:"PUBLIC_WAITERS"`
 	// PublicWaitTimeout is the longest a public wait blocks.
 	PublicWaitTimeout Duration `knob:"PUBLIC_WAIT_TIMEOUT"`
 	// PublicStreamMax is how long a public event stream stays open.
@@ -338,7 +339,9 @@ func (c *Config) setDefaults() {
 	if a.UserMetrics == nil {
 		a.UserMetrics = new(true)
 	}
-	def(&a.PublicWaiters, 1000)
+	if a.PublicWaiters == nil {
+		a.PublicWaiters = new(1000)
+	}
 	def(&a.PublicWaitTimeout, Duration(50*time.Second))
 	def(&a.PublicStreamMax, Duration(30*time.Minute))
 
@@ -443,7 +446,7 @@ func (c *Config) validate() error {
 	if c.API.WarmMaxLeases < 1 || c.API.WarmMaxLeasesPerToken < 1 {
 		bad("LLM_ROUTER_WARM_MAX_LEASES and LLM_ROUTER_WARM_MAX_LEASES_PER_TOKEN must be at least 1")
 	}
-	if c.API.PublicWaiters < 0 || c.API.PublicWaitTimeout < 0 || c.API.PublicStreamMax < 0 {
+	if *c.API.PublicWaiters < 0 || c.API.PublicWaitTimeout < 0 || c.API.PublicStreamMax < 0 {
 		bad("LLM_ROUTER_PUBLIC_WAITERS, _PUBLIC_WAIT_TIMEOUT and _PUBLIC_STREAM_MAX cannot be negative")
 	}
 	if c.Workers.Listen == "" && len(c.Workers.CCB.Brokers) == 0 && slices.ContainsFunc(c.Models, (*Model).RunsJobs) {

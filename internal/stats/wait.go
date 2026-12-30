@@ -3,7 +3,9 @@ package stats
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"reflect"
@@ -87,10 +89,29 @@ type watcher struct {
 	build sync.Mutex // one reading at a time
 
 	mu      sync.Mutex
-	at      time.Time // of the reading in snap
-	snap    map[string]*Availability
-	changed chan struct{} // closed when snap changes
+	snap    *reading
+	changed chan struct{} // closed when snap.av changes
 	open    int           // waiters
+}
+
+// reading is one look at the router. It is not changed once made.
+type reading struct {
+	av map[string]*Availability
+	at time.Time
+	// ended is, for each model that stopped being triggered without
+	// becoming ready, the time of the first reading that found it so. It
+	// is gone once the model is triggered or ready again.
+	ended map[string]time.Time
+}
+
+// graceEnd is when the model's grace window ends, if it is in one or has
+// been: zero if it was never seen triggered.
+func (r *reading) graceEnd(model string) time.Time {
+	t, ok := r.ended[model]
+	if !ok {
+		return time.Time{}
+	}
+	return t.Add(triggerGrace)
 }
 
 // availability reads every model's availability from one look at the
@@ -169,10 +190,10 @@ func (s *Server) readAvailability(now time.Time) map[string]*Availability {
 // current returns a reading taken no earlier than since, and a channel closed
 // when a newer one differs. Readings are at least rebuildGap apart; a caller
 // that needs a newer one waits for its turn.
-func (s *Server) current(ctx context.Context, since time.Time) (map[string]*Availability, <-chan struct{}, error) {
+func (s *Server) current(ctx context.Context, since time.Time) (*reading, <-chan struct{}, error) {
 	w := &s.watch
 	w.mu.Lock()
-	if w.snap != nil && !w.at.Before(since) {
+	if w.snap != nil && !w.snap.at.Before(since) {
 		defer w.mu.Unlock()
 		return w.snap, w.changed, nil
 	}
@@ -181,19 +202,22 @@ func (s *Server) current(ctx context.Context, since time.Time) (map[string]*Avai
 	w.build.Lock()
 	defer w.build.Unlock()
 	w.mu.Lock()
-	at := w.at
-	if w.snap != nil && !at.Before(since) {
+	snap := w.snap
+	w.mu.Unlock()
+	if snap != nil && !snap.at.Before(since) {
+		w.mu.Lock()
 		defer w.mu.Unlock()
 		return w.snap, w.changed, nil
 	}
-	w.mu.Unlock()
-	if wait := rebuildGap - s.now().Sub(at); w.snap != nil && wait > 0 {
-		t := time.NewTimer(wait)
-		select {
-		case <-ctx.Done():
-			t.Stop()
-			return nil, nil, context.Cause(ctx)
-		case <-t.C:
+	if snap != nil {
+		if wait := rebuildGap - s.now().Sub(snap.at); wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return nil, nil, context.Cause(ctx)
+			case <-t.C:
+			}
 		}
 	}
 	s.refresh()
@@ -202,8 +226,8 @@ func (s *Server) current(ctx context.Context, since time.Time) (map[string]*Avai
 	return w.snap, w.changed, nil
 }
 
-// refresh takes a new reading and wakes the waiters if it differs. The
-// caller holds watch.build.
+// refresh takes a new reading and wakes the waiters if the availability
+// differs. The caller holds watch.build.
 func (s *Server) refresh() {
 	now := s.now()
 	av := s.readAvailability(now)
@@ -213,11 +237,23 @@ func (s *Server) refresh() {
 	if w.changed == nil {
 		w.changed = make(chan struct{})
 	}
-	w.at = now
-	if w.snap != nil && reflect.DeepEqual(av, w.snap) {
+	prev := w.snap
+	next := &reading{av: av, at: now, ended: map[string]time.Time{}}
+	if prev != nil {
+		maps.Copy(next.ended, prev.ended)
+	}
+	for name, a := range av {
+		switch {
+		case a.Triggered || a.State == stateReady:
+			delete(next.ended, name)
+		case prev != nil && prev.av[name] != nil && prev.av[name].Triggered:
+			next.ended[name] = now
+		}
+	}
+	w.snap = next
+	if prev != nil && reflect.DeepEqual(av, prev.av) {
 		return
 	}
-	w.snap = av
 	close(w.changed)
 	w.changed = make(chan struct{})
 }
@@ -243,12 +279,18 @@ func (s *Server) watchLoop(ctx context.Context) {
 	}
 }
 
+// waiters is LLM_ROUTER_PUBLIC_WAITERS: how many may wait at once, with 0
+// turning waiting off.
+func (s *Server) waiters() int {
+	if p := s.Config.API.PublicWaiters; p != nil {
+		return *p
+	}
+	return 1000
+}
+
 // enter admits a waiter, unless too many are open.
 func (s *Server) enter() bool {
-	limit := s.Config.API.PublicWaiters
-	if limit == 0 {
-		limit = 1000
-	}
+	limit := s.waiters()
 	w := &s.watch
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -269,7 +311,7 @@ func (s *Server) leave() {
 // name may contain slashes.
 func (s *Server) serveModel(w http.ResponseWriter, r *http.Request) {
 	name, op, ok := cutLast(r.PathValue("path"), "/")
-	if !ok || (op != "events" && op != "wait") {
+	if !ok || (op != "events" && op != "wait") || s.waiters() == 0 {
 		http.NotFound(w, r)
 		return
 	}
@@ -285,29 +327,59 @@ func (s *Server) serveModel(w http.ResponseWriter, r *http.Request) {
 	)
 	if op == "wait" {
 		q := r.URL.Query()
-		switch q.Get("if") {
-		case "":
-		case "triggered":
+		// param is a parameter given at most once, and whether it was.
+		param := func(key string) (string, bool, error) {
+			switch v := q[key]; len(v) {
+			case 0:
+				return "", false, nil
+			case 1:
+				return v[0], true, nil
+			default:
+				return "", true, fmt.Errorf("%s: give it once", key)
+			}
+		}
+		bad := func(err error) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		}
+		v, given, err := param("if")
+		switch {
+		case err != nil:
+			bad(err)
+			return
+		case !given:
+		case v == "triggered":
 			needTrigger = true
 		default:
-			http.Error(w, "if: want triggered", http.StatusBadRequest)
+			bad(errors.New("if: want triggered"))
 			return
 		}
-		switch q.Get("accept") {
-		case "", "model":
-		case "fallback":
+		v, given, err = param("accept")
+		switch {
+		case err != nil:
+			bad(err)
+			return
+		case !given, v == "model":
+		case v == "fallback":
 			fallback = true
 		default:
-			http.Error(w, "accept: want model or fallback", http.StatusBadRequest)
+			bad(errors.New("accept: want model or fallback"))
 			return
 		}
-		if v := q.Get("timeout"); v != "" {
+		v, given, err = param("timeout")
+		if err != nil {
+			bad(err)
+			return
+		}
+		if given {
 			sec, err := strconv.ParseFloat(v, 64)
 			if err != nil || sec < 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
-				http.Error(w, "timeout: want seconds", http.StatusBadRequest)
+				bad(errors.New("timeout: want seconds"))
 				return
 			}
-			timeout = min(timeout, time.Duration(sec*float64(time.Second)))
+			// Compared in seconds: a huge value would overflow a Duration.
+			if sec < timeout.Seconds() {
+				timeout = time.Duration(sec * float64(time.Second))
+			}
 		}
 	}
 	if !s.enter() {
@@ -369,22 +441,22 @@ func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string,
 	ctx := r.Context()
 	// The first answer reflects everything that came before the request,
 	// such as the request that triggers the model.
-	av, changed, err := s.current(ctx, s.now())
+	rd, changed, err := s.current(ctx, s.now())
 	if err != nil {
 		return
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
+	// The grace window is the model's, kept with the readings, so a wait
+	// asked again during it carries on in it.
 	graceT := time.NewTimer(triggerGrace)
 	graceT.Stop()
 	defer graceT.Stop()
 	var grace <-chan time.Time
-	// ended says the grace window has passed, and the reading was taken at
-	// its end.
-	first, ended := true, false
+	first := true
 	for {
-		a := *av[model]
-		switch {
+		a := *rd.av[model]
+		switch end := rd.graceEnd(model); {
 		case a.State == stateReady:
 			writeJSON(w, http.StatusOK, WaitResult{Outcome: outcomeReady, Serving: model, Availability: a})
 			return
@@ -393,15 +465,16 @@ func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string,
 			return
 		case !triggered || a.Triggered:
 			graceT.Stop()
-			grace, ended = nil, false
-		case first:
-			writeJSON(w, http.StatusConflict, WaitResult{Outcome: outcomeNotTriggered, Availability: a})
-			return
-		case ended:
-			writeJSON(w, http.StatusConflict, WaitResult{Outcome: outcomeTriggerEnded, Availability: a})
+			grace = nil
+		case end.IsZero() || !rd.at.Before(end):
+			outcome := outcomeTriggerEnded
+			if first {
+				outcome = outcomeNotTriggered
+			}
+			writeJSON(w, http.StatusConflict, WaitResult{Outcome: outcome, Availability: a})
 			return
 		case grace == nil:
-			graceT.Reset(triggerGrace)
+			graceT.Reset(end.Sub(s.now()))
 			grace = graceT.C
 		}
 		first = false
@@ -412,12 +485,12 @@ func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string,
 			writeJSON(w, http.StatusRequestTimeout, WaitResult{Outcome: outcomeTimeout, Availability: a})
 			return
 		case <-grace:
-			if av, changed, err = s.current(ctx, s.now()); err != nil {
+			grace = nil
+			if rd, changed, err = s.current(ctx, s.now()); err != nil {
 				return
 			}
-			ended = true
 		case <-changed:
-			if av, changed, err = s.current(ctx, time.Time{}); err != nil {
+			if rd, changed, err = s.current(ctx, time.Time{}); err != nil {
 				return
 			}
 		}
@@ -429,7 +502,7 @@ func (s *Server) serveWait(w http.ResponseWriter, r *http.Request, model string,
 // The stream ends after streamMax; clients reconnect.
 func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, model string) {
 	ctx := r.Context()
-	av, changed, err := s.current(ctx, s.now().Add(-publicEvery))
+	rd, changed, err := s.current(ctx, s.now().Add(-publicEvery))
 	if err != nil {
 		return
 	}
@@ -448,7 +521,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, model strin
 	}
 	var last *Availability
 	event := func() bool {
-		a := av[model]
+		a := rd.av[model]
 		if last != nil && reflect.DeepEqual(a, last) {
 			return true
 		}
@@ -477,7 +550,7 @@ func (s *Server) serveEvents(w http.ResponseWriter, r *http.Request, model strin
 				return
 			}
 		case <-changed:
-			if av, changed, err = s.current(ctx, time.Time{}); err != nil || !event() {
+			if rd, changed, err = s.current(ctx, time.Time{}); err != nil || !event() {
 				return
 			}
 		}
