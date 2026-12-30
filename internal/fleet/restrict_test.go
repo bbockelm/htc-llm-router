@@ -306,3 +306,58 @@ func TestRestrictedOutsidersKeepNoLabJob(t *testing.T) {
 		}
 	}
 }
+
+// The model's MAX_WORKERS counts only open workers: with the open deployment
+// at it, the lab may still grow, and the open deployment may not.
+func TestRestrictedLabIsOutsideTheMaximum(t *testing.T) {
+	f, _ := restrictedFleet(t, "LLM_MODEL_m_MAX_WORKERS = 3\nLLM_DEPLOYMENT_m_lab_MAX_WORKERS = 2")
+	for i := range 3 {
+		readyWorker(f, fmt.Sprintf("wd%d", i), "d")
+	}
+	o := f.Outlook("m")
+	if !o.Deployments["lab"].Growable || o.Deployments["d"].Growable {
+		t.Errorf("with the open deployment at the maximum: %+v", o.Deployments)
+	}
+	readyWorker(f, "wl0", "lab")
+	readyWorker(f, "wl1", "lab")
+	if o := f.Outlook("m"); o.Growable {
+		t.Errorf("with the lab at its own maximum: %+v", o.Deployments)
+	}
+}
+
+// Open workers at the model's maximum do not make a lab job one too many.
+func TestRestrictedLabJobIsNotOverTheMaximum(t *testing.T) {
+	f, _ := restrictedFleet(t, "LLM_MODEL_m_MAX_WORKERS = 3")
+	for i := range 3 {
+		readyWorker(f, fmt.Sprintf("wd%d", i), "d")
+	}
+	now := time.Now()
+	w := &member{Worker: store.Worker{ID: "wl", Model: "m", Deployment: "lab", JobID: "1.0"},
+		job: pool.Job{ID: "1.0", WorkerID: "wl", State: pool.Idle}, idle: now}
+	f.mu.Lock()
+	f.workers["wl"] = w
+	f.mu.Unlock()
+	m := f.cfg.Model("m")
+	p := f.plan(m, now)
+	f.shrink(m, p.ds, p.deps, p.inService, p.ready, now)
+	if !w.drainBy.IsZero() {
+		t.Error("the lab job was given up as over the model's maximum")
+	}
+}
+
+// A model with only restricted deployments keeps its MAX_WORKERS over them.
+func TestRestrictedOnlyModelKeepsItsMaximum(t *testing.T) {
+	platform := runtime.GOOS + "/" + runtime.GOARCH
+	f, _ := newTestFleet(t, fmt.Sprintf(`LLM_MODEL_m_DEPLOYMENTS = lab
+LLM_MODEL_m_MAX_WORKERS = 1
+LLM_DEPLOYMENT_m_lab_MAX_WORKERS = 4
+LLM_DEPLOYMENT_m_lab_PLATFORM = %s
+LLM_DEPLOYMENT_m_lab_ENGINE_COMMAND = /bin/true
+LLM_DEPLOYMENT_m_lab_ALLOWED_USERS = alice`, platform))
+	ledgers := fairshare.Ledgers{"m": fairshare.New(time.Hour, 1, nil)}
+	f.SetScheduler(sched.New(f.cfg.Models, f.cfg.Queue, f.book, ledgers, f.Outlook, sched.Events{}), "pin")
+	readyWorker(f, "wl", "lab")
+	if o := f.Outlook("m"); o.Growable || o.Deployments["lab"].Growable {
+		t.Errorf("at the model's maximum: %+v", o)
+	}
+}

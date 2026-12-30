@@ -155,7 +155,7 @@ that are plain numbers in `$_CONDOR_MACHINE_AD` and `$_CONDOR_JOB_AD`.
 | `LLM_MODEL_<tag>_DESCRIPTION` | | |
 | `LLM_MODEL_<tag>_APIS` | `chat completions` | list of `chat`, `completions`, `responses`, `messages`, `embeddings` |
 | `LLM_MODEL_<tag>_CONTEXT_LENGTH` | 8192 | Tokens per request |
-| `LLM_MODEL_<tag>_MIN_WORKERS`, `_MAX_WORKERS` | 0, 1 | Workers in jobs; deployments at fixed addresses do not count |
+| `LLM_MODEL_<tag>_MIN_WORKERS`, `_MAX_WORKERS` | 0, 1 | Workers in jobs; deployments at fixed addresses do not count, nor do [restricted](#restricted-deployments) deployments if the model has an open one |
 | `LLM_MODEL_<tag>_REFERENCE_HARDWARE` | the first benchmarked | Hardware whose speed prices the model |
 | `LLM_MODEL_<tag>_DEPLOYMENTS` | | list of deployment tags, most preferred first. New workers go to the first that can take one; surplus workers of the last go first |
 | `LLM_MODEL_<tag>_FALLBACK` | | list of model tags from `LLM_ROUTER_MODELS`. Models that may answer an interactive request for this one; see below |
@@ -196,7 +196,7 @@ shares.
 | Knob | Default | |
 |---|---|---|
 | `PLATFORM` | `linux/arm64` | GOOS/GOARCH of the machines; picks the worker binary |
-| `MAX_WORKERS` | the model's | |
+| `MAX_WORKERS` | the model's | Workers of this deployment. A restricted deployment of a model with an open one is bounded only by this |
 | `SLOTS` | 4 | Requests the engine runs at once |
 | `MODEL_URL` | | Fetched by HTCondor file transfer for every job, e.g. `osdf:///...` |
 | `MODEL_PATH` | last part of `MODEL_URL` | Where the weights are in the job's directory |
@@ -238,7 +238,12 @@ for a key from `LLM_ROUTER_API_KEY_FILE`.
   allows them and can take one. A deployment whose job has waited
   `LLM_ROUTER_STARVED_AFTER` gives way to the next deployment that allows the
   same requests.
-- `MIN_WORKERS` workers go to the open deployments, if the model has any.
+- If the model has an open deployment with jobs, the model's `MIN_WORKERS` and
+  `MAX_WORKERS` count only the workers of its open deployments: the minimum
+  goes to them, and a restricted deployment is bounded only by its own
+  `MAX_WORKERS`, so other callers cannot use up the model's maximum before the
+  callers a restricted deployment allows get its workers. A model with only
+  restricted deployments counts all of them.
 - A request for a model whose every deployment is restricted to others falls
   back at once, without `FALLBACK_AFTER`, under the rules of
   [Fallback](#fallback), to a `FALLBACK` model the caller may use, and while it

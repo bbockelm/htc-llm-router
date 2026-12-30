@@ -118,6 +118,12 @@ func TestGrowRestricted(t *testing.T) {
 		{"others' warm lease does not start the lab", 0, 4, []demand{{leased: true}}, []supply{lab, shared}, []string{"shared"}},
 		{"nor does the lab's worker keep it", 0, 4, []demand{{leased: true}}, []supply{with(lab, func(s *supply) { s.ready = 1 }), shared}, []string{"shared"}},
 		{"a warm lease on what its holder may not use starts nothing", 0, 4, []demand{{leased: true}}, []supply{lab}, nil},
+		{"lab workers do not count toward the model's maximum", 0, 3, []demand{{interactiveRate: 9}, {access: 1, interactiveRate: 9}},
+			[]supply{with(lab, func(s *supply) { s.max = 2 }), with(shared, func(s *supply) { s.ready = 3 })}, []string{"lab", "lab"}},
+		{"nor does the maximum leave open room for them", 0, 4, []demand{{interactiveRate: 9}},
+			[]supply{with(lab, func(s *supply) { s.ready = 2 }), with(shared, func(s *supply) { s.ready = 3 })}, []string{"shared"}},
+		{"a model with only restricted deployments keeps its maximum", 0, 1, []demand{{access: 1, interactiveRate: 9}},
+			[]supply{with(lab, func(s *supply) { s.ready = 1 })}, nil},
 	} {
 		if got := grow(scaling, x.min, x.max, x.ds, x.deps); !slices.Equal(got, x.want) {
 			t.Errorf("%s: got %v, want %v", x.name, got, x.want)
@@ -159,5 +165,18 @@ func TestSpareRestricted(t *testing.T) {
 		if got := spare(scaling, x.ds, deps, before, after, x.victim); got != x.want {
 			t.Errorf("%s: %v", x.name, got)
 		}
+	}
+}
+
+// Outsiders fill the open deployment to the model's maximum, and no further;
+// the lab's callers then start the lab, up to its own maximum.
+func TestGrowFillsOpenThenLab(t *testing.T) {
+	c := scaling
+	c.MaxIdleJobs = 10
+	lab := supply{name: "lab", only: 1, max: 2, speed: 1}
+	shared := supply{name: "shared", max: 10, speed: 1}
+	ds := []demand{{interactiveRate: 9}, {access: 1, interactiveRate: 9}}
+	if got, want := grow(c, 0, 3, ds, []supply{lab, shared}), []string{"shared", "shared", "shared", "lab", "lab"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
