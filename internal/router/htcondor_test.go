@@ -61,7 +61,7 @@ LLM_DEPLOYMENT_test_fake_SUBMIT @=end
     request_memory = 128MB
     request_disk = 64MB
 @end
-LLM_DEPLOYMENT_test_fake_ENGINE_COMMAND = /bin/sh -c 'grep -q really {{.ModelPath}} && exec %s -listen 127.0.0.1:{{.Port}} -decode 2000'
+LLM_DEPLOYMENT_test_fake_ENGINE_COMMAND = /bin/sh -c 'grep -q really {{.ModelPath}} && exec %s -listen unix:{{.Socket}} -decode 2000'
 `, h.GetConfigFile(), collector, tokenFile, platform, testbin.Path(t, "htc-llm-worker"), platform, weights, testbin.Path(t, "htc-llm-fake-engine"))
 	file := filepath.Join(dir, "condor_config")
 	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {

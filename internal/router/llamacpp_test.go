@@ -24,7 +24,7 @@ func TestLlamaCpp(t *testing.T) {
 		t.Skip("llama-server is not on PATH")
 	}
 	e := start(t, opts{minWorkers: 1, maxWorkers: 2, slots: 2, continuation: "llama.cpp",
-		engine: server + " -m {{.ModelPath}} --alias {{.Model}} --host 127.0.0.1 --port {{.Port}} -np {{.Slots}} -c {{.TotalContext}}",
+		engine: server + " -m {{.ModelPath}} --alias {{.Model}} --host {{.Socket}} -np {{.Slots}} -c {{.TotalContext}}",
 		extra:  "LLM_MODEL_test_CONTEXT_LENGTH = 2048\nLLM_DEPLOYMENT_fake_MODEL_PATH = " + model})
 	e.waitWorkers(1)
 

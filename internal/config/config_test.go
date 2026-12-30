@@ -27,7 +27,7 @@ func TestExamplesAreValid(t *testing.T) {
 	m := c.Model("default")
 	spark, mac := m.Deployment("spark"), m.Deployment("mac")
 	if m.Name != "qwen3-30b" || spark.Slots != 8 || spark.MaxWorkers != 4 || spark.Submit["request_gpus"] != "1" ||
-		spark.Expect.Startup.D() != 10*time.Minute || spark.Engine.Command[2] != "{{.ModelPath}}" || len(spark.Engine.Command) != 15 ||
+		spark.Expect.Startup.D() != 10*time.Minute || spark.Engine.Command[2] != "{{.ModelPath}}" || len(spark.Engine.Command) != 13 ||
 		mac.Engine.Env["PATH"] != "/opt/homebrew/bin:/usr/bin:/bin" || c.Hardware["NVIDIA GB10"].Weight != 1 || c.Fairshare.Weights["teaching"] != 3 {
 		t.Errorf("%+v\n%+v\n%+v", m, spark, mac)
 	}
@@ -115,11 +115,28 @@ func TestMistakesAreReported(t *testing.T) {
 		{"LLM_ROUTER_STATE_DIR = state", "absolute path"},
 		{"LLM_ROUTER_MODELS = m m-2", "letters and digits"},
 		{"LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x 'y", "unbalanced"},
+		{"LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x --host {{.Socket}} --port {{.Port}}", "uses both {{.Port}} and {{.Socket}}"},
+		{"LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x --host {{.Socket}}\nLLM_DEPLOYMENT_m_d_ENGINE_ENV = PORT={{.Port}}", "uses both"},
+		{"LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x --host {{.Socket", "ENGINE_COMMAND: template"},
 	} {
 		_, err := load(t, small+x.extra+"\n")
 		if err == nil || !strings.Contains(err.Error(), x.want) {
 			t.Errorf("%s: %v", x.extra, err)
 		}
+	}
+}
+
+func TestEnginePortIsDeprecated(t *testing.T) {
+	c, err := load(t, small+"LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x --host 127.0.0.1 --port {{.Port}}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], "LLM_DEPLOYMENT_m_d_ENGINE_COMMAND uses {{.Port}}, which is deprecated") {
+		t.Errorf("%q", c.Warnings)
+	}
+	c, err = load(t, small+"LLM_DEPLOYMENT_m_d_ENGINE_COMMAND = x --host {{.Socket}}\n")
+	if err != nil || len(c.Warnings) != 0 {
+		t.Errorf("%v %q", err, c.Warnings)
 	}
 }
 
