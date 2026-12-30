@@ -156,13 +156,14 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 	met.Registry.MustRegister(&fleet.Collector{Fleet: fl, Sched: sc, Book: book, Models: cfg.Models, Users: *cfg.API.UserMetrics})
 
 	tokens := auth.NewTokens(st)
+	authn := auth.New(cfg.API, tokens, keys)
 	srv := &api.Server{Config: cfg, Sched: sc, Book: book, Members: fl.Members, Metrics: met, Log: log,
-		Auth: auth.New(cfg.API, tokens, keys), Warm: fl.Warm, Leases: fl.Leases, EndToken: fl.EndToken, WillStart: fl.WillStart, Started: time.Now()}
+		Auth: authn, Warm: fl.Warm, Leases: fl.Leases, EndToken: fl.EndToken, WillStart: fl.WillStart, Started: time.Now()}
 	admin := http.NewServeMux()
 	admin.Handle("GET /metrics", promhttp.HandlerFor(met.Registry, promhttp.HandlerOpts{}))
 	admin.HandleFunc("GET /status", srv.Status)
 	srv.RegisterAdmin(admin)
-	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook, Triggered: fl.Triggered,
+	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook, Triggered: fl.Triggered, Auth: authn,
 		Metrics: met, Store: st, Log: log, Started: srv.Started}
 	ui.Register(admin)
 	ui.RegisterPublic(admin)

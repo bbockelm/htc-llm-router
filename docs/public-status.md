@@ -116,6 +116,7 @@ The answer is the model's state, as in an event, with:
 | 404 | | No model by that name, or `LLM_ROUTER_PUBLIC_WAITERS` is 0 |
 | 503 | | `LLM_ROUTER_PUBLIC_WAITERS` streams and waits are open. Try again after `Retry-After` |
 | 400 | | A parameter is given twice, or has a value not listed above |
+| 401 | | The API token or key is invalid, expired or revoked, as for the API (also 400, 403 or 503 when the API would answer so) |
 
 A 200 means ready only with `outcome` `ready` or `fallback`; check it.
 
@@ -129,6 +130,36 @@ at the ingress. Setting it to 0 turns both endpoints off; they answer 404.
 
 While anyone waits, the router looks for changes every 10 seconds, so an
 event or a wait may come up to 10 seconds after the change.
+
+### With an API token
+
+A waiter may present an [API token](../README.md#api-tokens) or a key from
+`LLM_ROUTER_API_KEY_FILE`, as `Authorization: Bearer` or `X-Api-Key`, exactly
+as for the API; a gateway token names its user in `LLM_ROUTER_USER_HEADERS`.
+Its copies, its triggers and its fallbacks then count, besides what the public
+page counts, the restricted deployments the caller may use: with a token for
+a user or gateway a lab deployment allows, a ready lab copy makes the model
+ready, and demand that starts the lab triggers it. A token whose models or
+access give it nothing more of a model sees what everyone sees.
+
+A fallback counts only if the token may use it, as the API falls back only to
+models the token allows.
+
+A token that is invalid, expired or revoked is refused with 401, as by the
+API; it is never taken for no token. Without a token or key the user headers
+are ignored. Anything sent as a token or key is handled as the API handles it:
+without `LLM_ROUTER_API_KEY_FILE` or `LLM_ROUTER_REQUIRE_TOKEN`, a placeholder
+key that is not a token is anonymous, but the user headers are still checked,
+and a malformed one gets 400; with either set, a dummy such as
+`Bearer EMPTY` gets 401 where sending nothing gets the anonymous answer.
+Answers to a caller that presents a token or key carry
+`Cache-Control: private, no-store`, and every answer
+`Vary: Authorization, X-Api-Key`. An event stream ends when its token expires, and a wait times out
+then; a token revoked during a stream is not noticed until the client
+reconnects. Waiters with tokens share `LLM_ROUTER_PUBLIC_WAITERS` with
+everyone else. The answers still name no deployments, users or gateways. The
+endpoints send no CORS headers, so a page on another site cannot send a token
+to them.
 
 ### Triggered
 
