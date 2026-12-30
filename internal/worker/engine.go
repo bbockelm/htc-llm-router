@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -28,12 +27,11 @@ import (
 // engine is the running inference server.
 type engine struct {
 	cmd *exec.Cmd
-	// base is the engine's URL. For an engine on a socket its host is a
-	// placeholder: transport dials the socket whatever the URL says.
+	// base is the engine's URL. Its host is a placeholder: transport dials
+	// the socket whatever the URL says.
 	base      *url.URL
 	transport *http.Transport
-	// sockDir is the private directory that holds the engine's socket, or
-	// "" for an engine on a port.
+	// sockDir is the private directory that holds the engine's socket.
 	sockDir string
 	key     string
 	health  string
@@ -42,12 +40,10 @@ type engine struct {
 	err     error
 }
 
-// startEngine runs the command from the bootstrap, listening on a Unix socket
-// that it names with {{.Socket}}, or, for a command that still uses the
-// deprecated {{.Port}}, on a free loopback port.
-func startEngine(b *tunnel.Bootstrap, out io.Writer, log *slog.Logger) (*engine, error) {
-	listen, err := enginecmd.Listen(b.Command, b.Env)
-	if err != nil {
+// startEngine runs the command from the bootstrap, listening on the Unix
+// socket that it names with {{.Socket}}.
+func startEngine(b *tunnel.Bootstrap, out io.Writer) (*engine, error) {
+	if err := enginecmd.Check(b.Command, b.Env); err != nil {
 		return nil, fmt.Errorf("engine command: %w", err)
 	}
 	data := map[string]any{
@@ -58,27 +54,17 @@ func startEngine(b *tunnel.Bootstrap, out io.Writer, log *slog.Logger) (*engine,
 		transport: &http.Transport{MaxIdleConnsPerHost: 64, DisableCompression: true},
 		health:    b.HealthPath, log: &tail{max: 16 << 10}, done: make(chan struct{}),
 	}
-	if listen == enginecmd.Port {
-		log.Warn("the engine command uses {{.Port}}, which is deprecated and will be removed; use {{.Socket}}")
-		port, err := freePort()
-		if err != nil {
-			return nil, err
-		}
-		data[enginecmd.Port] = port
-		e.base = &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", port)}
-	} else {
-		dir, sock, err := engineSocket(socketBases())
-		if err != nil {
-			return nil, err
-		}
-		e.sockDir = dir
-		data[enginecmd.Socket] = sock
-		e.base = &url.URL{Scheme: "http", Host: "engine"}
-		// No Proxy: the host name is not a real one.
-		e.transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
-		}
+	dir, sock, err := engineSocket(socketBases())
+	if err != nil {
+		return nil, err
+	}
+	e.sockDir = dir
+	data[enginecmd.Socket] = sock
+	e.base = &url.URL{Scheme: "http", Host: "engine"}
+	// No Proxy: the host name is not a real one.
+	e.transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", sock)
 	}
 	if err := e.run(b, data, out); err != nil {
 		e.removeSocket()
@@ -107,8 +93,8 @@ func (e *engine) run(b *tunnel.Bootstrap, data map[string]any, out io.Writer) er
 		argv = append(argv, v)
 	}
 	e.key = rand.Text()
-	// An engine on a port listens on loopback, which other users of the
-	// machine can reach. vLLM and llama.cpp both take a key from the
+	// The socket's directory keeps other users of the machine out; the key
+	// is a second lock. vLLM and llama.cpp both take one from the
 	// environment.
 	env := append(os.Environ(), "VLLM_API_KEY="+e.key, "LLAMA_API_KEY="+e.key)
 	for k, v := range b.Env {
@@ -201,18 +187,6 @@ func (e *engine) exit() error {
 		return errors.New("engine exited with status 0")
 	}
 	return fmt.Errorf("engine exited: %w", e.err)
-}
-
-// freePort picks a loopback port for an engine command that uses the
-// deprecated {{.Port}}. The port is free only at the moment it is picked; this
-// goes away with {{.Port}}.
-func freePort() (int, error) {
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = l.Close() }()
-	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
 // waitReady polls the health endpoint until it says 200.

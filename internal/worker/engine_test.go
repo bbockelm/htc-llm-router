@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -86,7 +85,7 @@ func TestStartEngineOnSocket(t *testing.T) {
 		Env:        map[string]string{"HTC_LLM_HELPER_ENGINE": "1"},
 		HealthPath: "/health",
 	}
-	e, err := startEngine(b, io.Discard, slog.New(slog.DiscardHandler))
+	e, err := startEngine(b, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,9 +117,9 @@ func TestStartEngineOnSocket(t *testing.T) {
 	}
 }
 
-func TestStartEngineRefusesPortAndSocket(t *testing.T) {
-	b := &tunnel.Bootstrap{Command: []string{"engine", "--host", "{{.Socket}}", "--port", "{{.Port}}"}}
-	if _, err := startEngine(b, io.Discard, slog.New(slog.DiscardHandler)); !errors.Is(err, enginecmd.ErrBoth) {
+func TestStartEngineRefusesPort(t *testing.T) {
+	b := &tunnel.Bootstrap{Command: []string{"engine", "--port", "{{.Port}}"}}
+	if _, err := startEngine(b, io.Discard); !errors.Is(err, enginecmd.ErrPort) {
 		t.Errorf("got %v", err)
 	}
 }

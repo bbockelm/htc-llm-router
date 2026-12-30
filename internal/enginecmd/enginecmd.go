@@ -8,46 +8,31 @@ import (
 	"text/template/parse"
 )
 
-// The template fields that say where the engine listens.
-const (
-	// Socket is the path of a Unix socket in a directory only the job's
-	// user can enter.
-	Socket = "Socket"
-	// Port is a loopback TCP port. It is deprecated in favor of Socket: the
-	// worker can only pick a port that is free now, which another process
-	// may take before the engine binds it, and any user of the machine can
-	// connect to it.
-	Port = "Port"
-)
+// Socket is the template field for the path of the engine's Unix socket, in
+// a directory only the job's user can enter.
+const Socket = "Socket"
 
-// ErrBoth is returned for a command that uses both {{.Port}} and
-// {{.Socket}}.
-var ErrBoth = errors.New("uses both {{.Port}} and {{.Socket}}; use {{.Socket}} only")
+// ErrPort is returned for a command that uses {{.Port}}, which was removed.
+var ErrPort = errors.New("uses {{.Port}}, which was removed; listen on {{.Socket}} instead (llama-server --host {{.Socket}}, vllm serve --uds {{.Socket}})")
 
-// Listen reports how an engine started with command and env listens: Socket,
-// Port, or "" when the templates use neither.
-func Listen(command []string, env map[string]string) (string, error) {
+// Check reports an engine command or environment that uses {{.Port}}.
+func Check(command []string, env map[string]string) error {
 	words := append([]string(nil), command...)
 	for _, v := range env {
 		words = append(words, v)
 	}
 	uses, err := Uses(words...)
 	if err != nil {
-		return "", err
+		return err
 	}
-	switch {
-	case uses[Port] && uses[Socket]:
-		return "", ErrBoth
-	case uses[Port]:
-		return Port, nil
-	case uses[Socket]:
-		return Socket, nil
+	if uses["Port"] {
+		return ErrPort
 	}
-	return "", nil
+	return nil
 }
 
 // Uses reports which fields of the data the templates in words refer to, such
-// as Port for {{.Port}} or {{$.Port}}.
+// as Socket for {{.Socket}} or {{$.Socket}}.
 func Uses(words ...string) (map[string]bool, error) {
 	uses := map[string]bool{}
 	for _, w := range words {

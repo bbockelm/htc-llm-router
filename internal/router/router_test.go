@@ -487,16 +487,6 @@ func TestColdStartAndEveryAPI(t *testing.T) {
 	}
 }
 
-// TestDeprecatedEnginePort runs an engine command that still uses {{.Port}}.
-func TestDeprecatedEnginePort(t *testing.T) {
-	e := start(t, opts{maxWorkers: 1, slots: 1, engine: fmt.Sprintf("%s -listen 127.0.0.1:{{.Port}} -decode 2000 -load 200ms",
-		testbin.Path(t, "htc-llm-fake-engine"))})
-	resp := e.post("/v1/chat/completions", "alice", "", chat("hello", 3, false))
-	if body := read(t, resp); resp.StatusCode != 200 || !strings.Contains(body, words(3)) {
-		t.Fatalf("%d %s", resp.StatusCode, body)
-	}
-}
-
 func TestStreamSurvivesLostWorker(t *testing.T) {
 	e := start(t, opts{minWorkers: 2, maxWorkers: 2, slots: 2, decode: 100, continuation: "vllm"})
 	e.waitWorkers(2)
