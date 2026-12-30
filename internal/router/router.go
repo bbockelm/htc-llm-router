@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,7 +210,7 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 
 	var lc net.ListenConfig
 	listen := func(addr string) (net.Listener, error) {
-		l, err := lc.Listen(ctx, "tcp", addr)
+		l, err := lc.Listen(ctx, network(addr), addr)
 		if err == nil {
 			closers = append(closers, func() { _ = l.Close() })
 		}
@@ -322,6 +323,19 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 
 // Publish adds the router's state to its collector ad.
 func (r *Router) Publish(ad *classad.ClassAd) { r.srv.Publish(ad, r.URL) }
+
+// network is "tcp4" for an address whose host is an IPv4 address, such as
+// 0.0.0.0:9090, so that it listens on IPv4 only, and "tcp" otherwise.
+func network(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "tcp"
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
+		return "tcp4"
+	}
+	return "tcp"
+}
 
 // apiURL is the API's address as a client elsewhere would write it.
 func apiURL(listen string, tls bool, h *hconfig.Config) string {

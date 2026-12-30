@@ -54,6 +54,10 @@ Types:
 | `LLM_ROUTER_PUBLIC_WAIT_TIMEOUT` | 50 | seconds. Longest a public wait blocks. Keep it below the ingress's read timeout, 60 s for ingress-nginx |
 | `LLM_ROUTER_PUBLIC_STREAM_MAX` | 1800 | seconds. A public event stream is closed after this; clients reconnect |
 
+In `API_LISTEN`, `METRICS_LISTEN` and `WORKER_LISTEN`, an IPv4 address such as
+`0.0.0.0:PORT` or `127.0.0.1:PORT` listens on IPv4 only, and `:PORT` on IPv4 and
+IPv6.
+
 ## Under condor_master
 
 ```
