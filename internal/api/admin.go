@@ -23,7 +23,7 @@ type tokenView struct {
 func (s *Server) RegisterAdmin(mux *http.ServeMux) {
 	// Browsers on other sites may not change anything.
 	cop := http.NewCrossOriginProtection()
-	h := func(pattern string, f http.HandlerFunc) { mux.Handle(pattern, cop.Handler(f)) }
+	h := func(pattern string, f http.HandlerFunc) { mux.Handle(pattern, cop.Handler(noStore(f))) }
 	h("GET /admin/tokens", s.listTokens)
 	h("POST /admin/tokens", s.createToken)
 	h("DELETE /admin/tokens/{id}", s.revokeToken)
@@ -34,6 +34,15 @@ func (s *Server) RegisterAdmin(mux *http.ServeMux) {
 		}
 		writeJSON(w, map[string]any{"leases": leases})
 	})
+}
+
+// noStore keeps caches from answering for the admin API: a list read from one
+// would hide a token just created or revoked.
+func noStore(f http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		f(w, r)
+	}
 }
 
 // adminName is who the admin listener's proxy says is asking.
@@ -109,7 +118,6 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 	}
 	s.Log.Info("created API token", "token", t.ID, "kind", t.Kind, "user", t.User, "gateway", t.Gateway,
 		"models", t.Models, "warm", t.Warm, "expires", t.ExpiresAt, "by", by)
-	w.Header().Set("Cache-Control", "no-store")
 	writeJSONStatus(w, http.StatusCreated, map[string]any{"secret": secret, "token": tokenView{t, tk.State(t)}})
 }
 

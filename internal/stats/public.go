@@ -96,25 +96,14 @@ type publicCache struct {
 	err  error
 }
 
-var publicFiles = map[string]string{
-	"":          "static/public.html",
-	"public.js": "static/public.js",
-	"common.js": "static/common.js",
-	"style.css": "static/style.css",
-}
-
-// RegisterPublic adds the public page and its data under /public/. Nothing
-// else is served under that prefix.
+// RegisterPublic adds the public page, its files and its data under /public/.
+// Nothing else is served under that prefix.
 func (s *Server) RegisterPublic(mux *http.ServeMux) {
 	mux.Handle("GET /public/api/status", secure(http.HandlerFunc(s.servePublic)))
 	mux.Handle("GET /public/api/models/{path...}", secure(http.HandlerFunc(s.serveModel)))
+	pages := s.pages()
 	mux.Handle("GET /public/{file...}", secure(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		name, ok := publicFiles[r.PathValue("file")]
-		if !ok {
-			http.NotFound(w, r)
-			return
-		}
-		http.ServeFileFS(w, r, static, name)
+		pages.Public(w, r, r.PathValue("file"))
 	})))
 }
 

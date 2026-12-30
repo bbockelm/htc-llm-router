@@ -1,6 +1,8 @@
 package stats
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -19,6 +21,7 @@ import (
 	"github.com/bbockelm/htc-llm-router/internal/perf"
 	"github.com/bbockelm/htc-llm-router/internal/sched"
 	"github.com/bbockelm/htc-llm-router/internal/store"
+	"github.com/bbockelm/htc-llm-router/internal/webui"
 )
 
 // fixture is a router with one model, one worker in service and one job
@@ -67,7 +70,7 @@ func fixtureIn(t *testing.T, now time.Time, file string) (*Server, fairshare.Led
 		Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Metrics: metrics.New(), Store: st,
 		Members: func() []fleet.Member { return members },
 		Outlook: func(string) sched.Outlook { return sched.Outlook{Growable: true} },
-		Log:     slog.New(slog.DiscardHandler), Started: now.Add(-2 * time.Hour),
+		Log:     slog.New(slog.DiscardHandler), Started: now.Add(-2 * time.Hour), Pages: testPages,
 	}, ledgers
 }
 
@@ -283,10 +286,9 @@ func TestPageHeaders(t *testing.T) {
 		path, status, typ, body string
 	}{
 		{"/", "302", "", ""},
-		{"/ui/", "200", "text/html", `<script src="app.js"`},
-		{"/ui/app.js", "200", "text/javascript", "use strict"},
-		{"/ui/common.js", "200", "text/javascript", "window.ui"},
-		{"/ui/style.css", "200", "text/css", "--series"},
+		{"/ui/", "200", "text/html", "ADMIN PAGE"},
+		{"/ui/_next/static/chunks/a.js", "200", "text/javascript", "ADMIN CHUNK"},
+		{"/ui/_next/static/chunks/a.css", "200", "text/css", "--series"},
 		{"/ui/api/stats", "200", "application/json", `"models"`},
 		{"/ui/api/stats?window=year", "400", "", ""},
 		{"/ui/missing.js", "404", "", ""},
@@ -316,21 +318,36 @@ func TestPageHeaders(t *testing.T) {
 	}
 }
 
-// The page must work under the CSP: no inline script or style, nothing from
-// elsewhere.
-func TestPageIsSelfContained(t *testing.T) {
-	for _, f := range []string{"static/index.html", "static/app.js", "static/common.js", "static/style.css", "static/public.html", "static/public.js"} {
-		b, err := static.ReadFile(f)
+// A page's inline scripts, and only those, are allowed by hash.
+func TestPagePolicy(t *testing.T) {
+	s, _ := fixture(t, time.Now())
+	mux := http.NewServeMux()
+	s.Register(mux)
+	s.RegisterPublic(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	for path, script := range map[string]string{"/ui/": "admin()", "/public/": "pub()"} {
+		resp, err := http.Get(srv.URL + path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// The SVG namespace is a name, not a fetch.
-		text := strings.ReplaceAll(string(b), "http://www.w3.org/2000/svg", "")
-		for _, bad := range []string{"http://", "https://", "<script>", "style=\"", "onclick", "onload", "eval(", "new Function", "innerHTML", "@import"} {
-			if strings.Contains(text, bad) {
-				t.Errorf("%s contains %q", f, bad)
-			}
+		_ = resp.Body.Close()
+		h := sha256.Sum256([]byte(script))
+		want := webui.Policy + "; script-src 'self' 'sha256-" + base64.StdEncoding.EncodeToString(h[:]) + "'"
+		if got := resp.Header.Get("Content-Security-Policy"); got != want {
+			t.Errorf("%s: CSP %q, want %q", path, got, want)
 		}
+	}
+	resp, err := http.Get(srv.URL + "/ui/_next/static/chunks/a.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := resp.Header.Get("Content-Security-Policy"); got != webui.Policy {
+		t.Errorf("script: CSP %q", got)
+	}
+	if got := resp.Header.Get("Cache-Control"); !strings.Contains(got, "immutable") {
+		t.Errorf("script: Cache-Control %q", got)
 	}
 }
 

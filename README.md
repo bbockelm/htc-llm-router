@@ -17,6 +17,8 @@ authenticate users.
 
 ## Try it without HTCondor or a GPU
 
+With Go and Node.js 24 (for the web pages; `make build workers` skips them):
+
 ```sh
 make
 PATH=$PWD/bin:$PATH bin/htc-llm-router -config examples/local.conf

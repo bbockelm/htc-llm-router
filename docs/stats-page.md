@@ -55,10 +55,32 @@ since the router started compared with a fair share; running and waiting
 requests. Only GPU time counts toward fair share.
 
 **Access**: the API tokens, active ones by default, with who created each and
-when it was last used; a form to create one, whose secret is shown once; a button
-to revoke one; and the warm leases in force, with who holds each and when it
+when it was last used; a form to create one, choosing its models and the models
+it may keep warm from those configured, whose secret is shown once with a button
+to copy it; a button to revoke one; and the warm leases in force, with who holds each and when it
 ends. See [API tokens](../README.md#api-tokens). Where a proxy keeps `/admin/`
 from the viewer, or asks for a separate sign-in, the tab says so instead.
+
+## Building it
+
+The pages are a [Next.js](https://nextjs.org) app in `frontend/`, built as static
+files and embedded in the router. `make` builds them, which needs Node.js 24;
+`make build` embeds the last ones built. A router built without them, as by a plain
+`go build`, serves a placeholder.
+
+To work on them, run a router, then in `frontend/`:
+
+```sh
+npm ci
+npm run dev          # the stats page, at http://localhost:3000/ui/
+npm run dev:public   # the public page, at http://localhost:3000/public/
+```
+
+The pages reload as you edit them and read their data from the router's admin
+listener at `ROUTER_ADMIN_URL` (default `http://127.0.0.1:9090`). The dev server
+listens on 127.0.0.1 only: it passes token management through to the router.
+`make ui-check` lints, type-checks and tests them. `go test -tags embed_frontend`
+needs the pages built first, with `make ui`.
 
 ## Data
 

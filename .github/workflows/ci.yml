@@ -21,3 +21,31 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.16.0
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      # The router with the pages built into it.
+      - working-directory: .
+        run: |
+          cp -R frontend/dist/ui frontend/dist/public internal/webui/dist/
+          go vet -tags embed_frontend ./...
+          go test -tags embed_frontend ./internal/webui/ ./internal/stats/
+          CGO_ENABLED=0 go build -tags embed_frontend -o /dev/null ./cmd/htc-llm-router

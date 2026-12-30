@@ -1,9 +1,11 @@
 # Public status page
 
 The admin listener (`LLM_ROUTER_METRICS_LISTEN`) serves a status page that needs
-no sign-in at `/public/`, its data as JSON at `/public/api/status`, and ways to
+no sign-in at `/public/`, its scripts and styles under `/public/_next/static/`,
+its data as JSON at `/public/api/status`, and ways to
 [wait for a model](#waiting-for-a-model) under `/public/api/models/`. Nothing
-else is served under `/public/`.
+else is served under `/public/`; the page is built on its own and holds nothing of
+the stats page.
 
 To publish it, have the ingress forward only the `/public/` prefix to the admin
 listener, unchanged. Everything else on the admin listener stays private.
