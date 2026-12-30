@@ -39,7 +39,8 @@ waiting requests by priority; demand and capacity in GPUs of the model's
 reference hardware; requests per minute over the last 5 minutes; requests,
 failures (status 500 and above), time to first token, queue wait and worker
 startup over the time range. A deployments table gives the same worker counts per
-deployment and the usual startup time. Charts per model show requests per minute,
+deployment, the users and gateways a restricted deployment allows, and the usual
+startup time. Charts per model show requests per minute,
 median time to first token and waiting requests over the time range.
 
 **Workers**: one row per worker job: model, deployment, machine, hardware,

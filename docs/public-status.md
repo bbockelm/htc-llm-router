@@ -24,7 +24,12 @@ Per model:
   tokens, GPU-hours, median time to first token and median output tokens per
   second.
 
-It never shows users, counts of users, machines, job or worker identifiers,
+GPU types, copies and the usual startup count only the model's open
+deployments, if it has any, and not its
+[restricted ones](configuration.md#restricted-deployments). Requests and use
+count every deployment.
+
+It never shows users, counts of users, allowed users or gateways, machines, job or worker identifiers,
 addresses, fair-share weights or error messages.
 
 ## Data

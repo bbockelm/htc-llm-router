@@ -245,7 +245,7 @@ func TestFixedIsNotScaled(t *testing.T) {
 	go func() {
 		_, _ = f.sched.Acquire(wctx, &sched.Request{ID: "w", User: "u", Model: "fx", PromptTokens: 1, ExpectedOutput: 1})
 	}()
-	f.FellBack("fx", "m")
+	f.FellBack("fx", "m", 0)
 	for range 3 {
 		f.step(ctx)
 	}
@@ -269,12 +269,12 @@ func TestFixedIsNotScaled(t *testing.T) {
 // enough does not grow.
 func TestFixedCapacityCounts(t *testing.T) {
 	deps := []supply{{name: "d", max: 4, speed: 1}}
-	d := demand{interactiveRate: 0.5}
-	if add := grow(scaling, 0, 4, d, deps); len(add) != 1 {
+	ds := []demand{{interactiveRate: 0.5}}
+	if add := grow(scaling, 0, 4, ds, deps); len(add) != 1 {
 		t.Fatalf("without the fixed deployment: %v", add)
 	}
-	d.fixed = 1
-	if add := grow(scaling, 0, 4, d, deps); len(add) != 0 {
+	deps = append(deps, supply{name: "k", fixed: true, ready: 1, speed: 1})
+	if add := grow(scaling, 0, 4, ds, deps); len(add) != 0 {
 		t.Errorf("with it: %v", add)
 	}
 }

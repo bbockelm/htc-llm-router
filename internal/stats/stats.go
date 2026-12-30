@@ -206,6 +206,10 @@ type Deployment struct {
 	Workers    map[string]int `json:"workers"`
 	// Fixed marks a deployment at a fixed address, which runs no jobs.
 	Fixed bool `json:"fixed,omitempty"`
+	// AllowedUsers and AllowedGateways are who may use a restricted
+	// deployment.
+	AllowedUsers    []string `json:"allowed_users,omitempty"`
+	AllowedGateways []string `json:"allowed_gateways,omitempty"`
 	// StartupSeconds is the usual time from job start to ready, measured or,
 	// before any worker has started, configured.
 	StartupSeconds  float64 `json:"usual_startup_seconds"`
@@ -371,6 +375,7 @@ func (s *Server) Build(ctx context.Context, now time.Time, name string, window t
 			p := s.Book.ForDeployment(m.Name, d.Name)
 			out.Deployments = append(out.Deployments, Deployment{Model: m.Name, Name: d.Name, Hardware: d.Hardware,
 				MaxWorkers: d.MaxWorkers, Slots: d.Slots, Workers: count(m.Name, d.Name), Fixed: d.Fixed(),
+				AllowedUsers: d.AllowedUsers, AllowedGateways: d.AllowedGateways,
 				StartupSeconds: p.StartupSeconds, StartupMeasured: measured[[2]string{m.Name, d.Name}]})
 		}
 	}

@@ -318,3 +318,23 @@ func TestRevokeBeatsCache(t *testing.T) {
 		t.Errorf("revoked, but cached by a racing lookup: %v", err)
 	}
 }
+
+// Only a token or a key vouches for a caller; a caller of no known kind, such
+// as the zero Caller, does not.
+func TestVouched(t *testing.T) {
+	for _, c := range []struct {
+		kind Kind
+		want bool
+	}{{User, true}, {Gateway, true}, {KeyFile, true}, {Anonymous, false}, {"", false}, {"other", false}} {
+		if got := (Caller{Kind: c.kind, User: "alice"}).Vouched(); got != c.want {
+			t.Errorf("%q: %v", c.kind, got)
+		}
+	}
+	m := &config.Model{Deployments: []*config.Deployment{{Name: "lab", AllowedUsers: []string{"alice"}}}}
+	if a := (Caller{User: "alice"}).Access(m); a != 0 {
+		t.Errorf("a zero caller naming alice: access %b", a)
+	}
+	if a := (Caller{Kind: User, User: "alice"}).Access(m); a != 1 {
+		t.Errorf("alice's user token: access %b", a)
+	}
+}

@@ -21,7 +21,7 @@ func TestFallbackStartsTheModel(t *testing.T) {
 	if len(p.submitted) != 0 {
 		t.Fatalf("submitted %v with nothing to do", p.submitted)
 	}
-	f.FellBack("m", "other")
+	f.FellBack("m", "other", 0)
 	select {
 	case <-f.kick:
 	default:
@@ -42,13 +42,15 @@ func TestFallbackCountsAsUse(t *testing.T) {
 	f.workers = map[string]*member{"w": w}
 	deps := []supply{{name: "d", max: 1, pending: 1, idle: 1, speed: 1}}
 	t0 := time.Now()
-	d := demand{fellBack: t0.Add(10 * time.Minute)}
-	f.shrink(m, d, 1, nil, deps, t0)
-	f.shrink(m, d, 1, nil, deps, t0.Add(idle))
+	fellBack := t0.Add(10 * time.Minute)
+	inService := []float64{1}
+	ds := []demand{{wanted: true, wantedAt: fellBack}}
+	f.shrink(m, ds, deps, inService, nil, t0)
+	f.shrink(m, ds, deps, inService, nil, t0.Add(idle))
 	if !w.drainBy.IsZero() {
 		t.Fatalf("given up %v after the surplus began, %v after a request went elsewhere", idle, idle-10*time.Minute)
 	}
-	f.shrink(m, d, 1, nil, deps, d.fellBack.Add(idle))
+	f.shrink(m, ds, deps, inService, nil, fellBack.Add(idle))
 	if w.drainBy.IsZero() {
 		t.Fatal("kept past the idle timeout")
 	}

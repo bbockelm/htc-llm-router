@@ -3,6 +3,7 @@
 package fleet
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -55,10 +56,11 @@ type Fleet struct {
 	kick        chan struct{}
 	quarantined chan string
 
-	// fellBack is when a request for each model was last given to another.
+	// wanted is when callers with each access last wanted each model with
+	// nothing in its queue: a request of theirs was given to another model.
 	// Its lock is taken under the scheduler's.
-	fbMu     sync.Mutex
-	fellBack map[string]time.Time
+	fbMu   sync.Mutex
+	wanted map[string]map[config.Access]time.Time
 
 	leaseMu sync.Mutex
 	leases  map[leaseKey]WarmLease
@@ -118,7 +120,7 @@ func New(ctx context.Context, cfg *config.Config, p pool.Pool, st *store.Store, 
 		kick: make(chan struct{}, 1), quarantined: make(chan string, 64),
 		workers: map[string]*member{}, deps: map[string]*depState{},
 		surplus: map[string]time.Time{}, strikes: map[string][]time.Time{},
-		fellBack: map[string]time.Time{}, leases: map[leaseKey]WarmLease{}, endedTokens: map[string]bool{}, started: time.Now(),
+		wanted: map[string]map[config.Access]time.Time{}, leases: map[leaseKey]WarmLease{}, endedTokens: map[string]bool{}, started: time.Now(),
 	}
 	for _, m := range cfg.Models {
 		for _, d := range m.Deployments {
@@ -162,11 +164,22 @@ func (f *Fleet) Quarantine(worker string) {
 }
 
 // FellBack is called by the scheduler, which holds its lock, when a request
-// for one model was given to another. The model asked for counts as wanted, and
-// as used, as if it had served the request.
-func (f *Fleet) FellBack(from, _ string) {
+// for one model was given to another. The model asked for counts as wanted by
+// the request's callers, and as used, as if it had served the request.
+func (f *Fleet) FellBack(from, _ string, a config.Access) {
+	f.want(from, a, time.Now())
+}
+
+// want records that callers with this access want the model, though none of
+// their requests waits for it.
+func (f *Fleet) want(model string, a config.Access, at time.Time) {
 	f.fbMu.Lock()
-	f.fellBack[from] = time.Now()
+	if f.wanted[model] == nil {
+		f.wanted[model] = map[config.Access]time.Time{}
+	}
+	if at.After(f.wanted[model][a]) {
+		f.wanted[model][a] = at
+	}
 	f.fbMu.Unlock()
 	f.Kick()
 }
@@ -179,7 +192,8 @@ func (f *Fleet) Kick() {
 	}
 }
 
-// Outlook tells the scheduler what capacity may still come.
+// Outlook tells the scheduler what capacity may still come, for each
+// deployment of a model that has restricted ones.
 func (f *Fleet) Outlook(model string) sched.Outlook {
 	m := f.cfg.Model(model)
 	if m == nil {
@@ -188,32 +202,47 @@ func (f *Fleet) Outlook(model string) sched.Outlook {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var o sched.Outlook
+	if m.Restricted() {
+		o.Deployments = map[string]sched.Outlook{}
+	}
+	deps := f.supply(m, time.Now())
 	total, all := 0, 0
-	for _, s := range f.supply(m, time.Now()) {
+	for _, s := range deps {
 		total += s.ready + s.pending - s.stuck
 		all += s.ready + s.pending
-		o.Pending += s.pending
-		o.Growable = o.Growable || (!s.blocked && s.ready+s.pending < s.max)
 	}
-	o.Growable = o.Growable && total < m.MaxWorkers
+	for _, s := range deps {
+		x := sched.Outlook{Pending: s.pending, Growable: !s.blocked && s.ready+s.pending < s.max && total < m.MaxWorkers}
+		o.Pending += x.Pending
+		o.Growable = o.Growable || x.Growable
+		if o.Deployments != nil {
+			o.Deployments[s.name] = x
+		}
+	}
 	if all == 0 && m.RunsJobs() {
 		f.Kick() // nothing has been submitted; do not wait for the next interval
 	}
 	// A deployment at a fixed address that is out of service is expected back.
 	for _, x := range f.fixed {
-		o.Growable = o.Growable || (x.m.Name == m.Name && x.state != fixedReady)
+		if x.m.Name == m.Name && x.state != fixedReady {
+			o.Growable = true
+			if o.Deployments != nil {
+				o.Deployments[x.d.Name] = sched.Outlook{Growable: true}
+			}
+		}
 	}
 	return o
 }
 
-// supply describes a model's deployments. The caller holds the lock.
+// supply describes a model's deployments that run jobs. The caller holds the
+// lock.
 func (f *Fleet) supply(m *config.Model, now time.Time) []supply {
 	out := make([]supply, 0, len(m.Deployments))
-	for _, d := range m.Deployments {
+	for i, d := range m.Deployments {
 		if d.Fixed() {
 			continue
 		}
-		s := supply{name: d.Name, max: d.MaxWorkers, speed: f.book.DeploymentSpeed(m.Name, d.Name)}
+		s := supply{name: d.Name, only: m.Only(i), max: d.MaxWorkers, speed: f.book.DeploymentSpeed(m.Name, d.Name)}
 		for _, w := range f.workers {
 			if w.Model != m.Name || w.Deployment != d.Name || w.removing || w.expiring {
 				continue
@@ -737,29 +766,29 @@ func encode(e tunnel.Endpoints) string {
 func (f *Fleet) scale(ctx context.Context, m *config.Model) {
 	now := time.Now()
 	p := f.plan(m, now)
-	d, add := p.d, p.add
 	priority := 0
-	if d.interactiveCount > 0 || d.wanted || len(d.leases) > 0 {
+	if slices.ContainsFunc(p.ds, func(d demand) bool { return d.interactiveCount > 0 || d.wanted || d.leased }) {
 		priority = 10
 	}
-	for _, name := range add {
+	for _, name := range p.add {
 		if err := f.submit(ctx, m, m.Deployment(name), p.avoid, priority); err != nil {
 			f.met.PoolErrors.WithLabelValues("submit").Inc()
 			f.log.Error("cannot submit worker", "model", m.Name, "deployment", name, "err", err)
 			break
 		}
 	}
-	if len(add) == 0 {
-		f.shrink(m, d, p.capacity, p.ready, p.deps, now)
+	if len(p.add) == 0 {
+		f.shrink(m, p.ds, p.deps, p.inService, p.ready, now)
 	}
 }
 
 // planned is what the scaler makes of a model's load.
 type planned struct {
-	d        demand
-	capacity float64
-	ready    []sched.WorkerStat
-	deps     []supply
+	ds   []demand
+	deps []supply
+	// inService is the speed in service of each deployment in deps.
+	inService []float64
+	ready     []sched.WorkerStat
 	// add lists the deployments to submit a worker to.
 	add   []string
 	avoid []string
@@ -767,45 +796,104 @@ type planned struct {
 
 func (f *Fleet) plan(m *config.Model, now time.Time) planned {
 	st := f.sched.Stats(m.Name)
-	d := demand{
-		interactiveRate: st.Rate[sched.Interactive], batchRate: st.Rate[sched.Batch],
-		interactiveQueue: st.QueuedWork[sched.Interactive], batchQueue: st.QueuedWork[sched.Batch],
-		interactiveCount: st.Queued[sched.Interactive], batchCount: st.Queued[sched.Batch],
-	}
-	f.fbMu.Lock()
-	d.fellBack = f.fellBack[m.Name]
-	f.fbMu.Unlock()
-	d.wanted = !d.fellBack.IsZero() && now.Sub(d.fellBack) < f.cfg.Scaling.IdleTimeout.D()
-	d.leases = f.leasesOn(m.Name, now)
-	capacity := 0.0
-	var ready []sched.WorkerStat
-	for _, w := range st.Workers {
-		d.inflight += w.Inflight
-		if w.State == sched.Ready.String() {
-			capacity += w.Speed
-			ready = append(ready, w)
-			if dep := m.Deployment(w.Key.Deployment); dep != nil && dep.Fixed() {
-				d.fixed += w.Speed
-			}
-		}
-	}
+	ds := f.demands(m, st, now)
 
 	f.mu.Lock()
-	deps := f.supply(m, now)
-	if len(deps) > 0 {
-		d.startup = time.Duration(f.book.ForDeployment(m.Name, deps[0].name).StartupSeconds * float64(time.Second))
+	deps, inService, ready := withFixed(m, f.supply(m, now), st.Workers)
+	for i := range ds {
+		if j := slices.IndexFunc(deps, func(s supply) bool { return !s.fixed && ds[i].may(s) }); j >= 0 {
+			ds[i].startup = time.Duration(f.book.ForDeployment(m.Name, deps[j].name).StartupSeconds * float64(time.Second))
+		}
 	}
-	add := grow(f.cfg.Scaling, m.MinWorkers, m.MaxWorkers, d, deps)
+	add := grow(f.cfg.Scaling, m.MinWorkers, m.MaxWorkers, ds, deps)
 	avoid := f.avoid(now)
 	f.mu.Unlock()
-	return planned{d: d, capacity: capacity, ready: ready, deps: deps, add: add, avoid: avoid}
+	return planned{ds: ds, deps: deps, inService: inService, ready: ready, add: add, avoid: avoid}
 }
 
 // WillStart reports whether the scaler is about to submit a worker for the
-// model.
-func (f *Fleet) WillStart(model string) bool {
+// model that a caller with this access may use.
+func (f *Fleet) WillStart(model string, access config.Access) bool {
 	m := f.cfg.Model(model)
-	return m != nil && len(f.plan(m, time.Now()).add) > 0
+	if m == nil {
+		return false
+	}
+	return slices.ContainsFunc(f.plan(m, time.Now()).add, func(name string) bool { return access.May(m.OnlyFor(name)) })
+}
+
+// demands splits a model's load and warm leases by the callers' access to its
+// restricted deployments. Callers who may not use the model at all want
+// nothing of it.
+func (f *Fleet) demands(m *config.Model, st sched.Stats, now time.Time) []demand {
+	by := map[config.Access]*demand{}
+	get := func(a config.Access) *demand {
+		if by[a] == nil {
+			by[a] = &demand{access: a}
+		}
+		return by[a]
+	}
+	for a, x := range st.Demand {
+		d := get(a)
+		d.interactiveRate, d.batchRate = x.Rate[sched.Interactive], x.Rate[sched.Batch]
+		d.interactiveQueue, d.batchQueue = x.QueuedWork[sched.Interactive], x.QueuedWork[sched.Batch]
+		d.interactiveCount, d.batchCount = x.Queued[sched.Interactive], x.Queued[sched.Batch]
+		d.inflight = x.Running
+	}
+	f.fbMu.Lock()
+	for a, t := range f.wanted[m.Name] {
+		if now.Sub(t) >= f.cfg.Scaling.IdleTimeout.D() {
+			delete(f.wanted[m.Name], a)
+			continue
+		}
+		if !m.Serves(a) {
+			continue
+		}
+		d := get(a)
+		d.wanted = true
+		if t.After(d.wantedAt) {
+			d.wantedAt = t
+		}
+	}
+	f.fbMu.Unlock()
+	for _, l := range f.leasesOn(m.Name, now) {
+		if a := m.Access(l.User, l.Gateway, l.Vouched); m.Serves(a) {
+			get(a).leased = true
+		}
+	}
+	out := make([]demand, 0, len(by))
+	for _, d := range by {
+		out = append(out, *d)
+	}
+	slices.SortFunc(out, func(a, b demand) int { return cmp.Compare(a.access, b.access) })
+	return out
+}
+
+// withFixed adds a model's deployments at fixed addresses to its supply. It
+// returns as well the speed in service of each deployment, and the workers in
+// service.
+func withFixed(m *config.Model, deps []supply, workers []sched.WorkerStat) ([]supply, []float64, []sched.WorkerStat) {
+	for i, d := range m.Deployments {
+		if d.Fixed() {
+			deps = append(deps, supply{name: d.Name, only: m.Only(i), fixed: true})
+		}
+	}
+	speed := make([]float64, len(deps))
+	var ready []sched.WorkerStat
+	for _, w := range workers {
+		if w.State != sched.Ready.String() {
+			continue
+		}
+		ready = append(ready, w)
+		i := slices.IndexFunc(deps, func(s supply) bool { return s.name == w.Key.Deployment })
+		if i < 0 {
+			continue
+		}
+		speed[i] += w.Speed
+		if deps[i].fixed {
+			deps[i].ready, deps[i].speed = 1, w.Speed
+		}
+	}
+	return deps, speed, ready
 }
 
 func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deployment, avoid []string, priority int) error {
@@ -859,13 +947,17 @@ func (f *Fleet) submit(ctx context.Context, m *config.Model, d *config.Deploymen
 }
 
 // shrink gives up one worker when the load has fit without it for a while.
-func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sched.WorkerStat, deps []supply, now time.Time) {
+// inService is the speed of each deployment's workers in service, and ready
+// are those workers.
+func (f *Fleet) shrink(m *config.Model, ds []demand, deps []supply, inService []float64, ready []sched.WorkerStat, now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	total, idle := 0, 0
 	for _, s := range deps {
-		total += s.ready + s.pending
-		idle += s.idle
+		if !s.fixed {
+			total += s.ready + s.pending
+			idle += s.idle
+		}
 	}
 	if total > m.MaxWorkers && total-idle >= m.MaxWorkers {
 		// A deployment that could not get a machine was passed over for another
@@ -880,50 +972,112 @@ func (f *Fleet) shrink(m *config.Model, d demand, capacity float64, ready []sche
 	// Give up what helps least: an idle job, then a worker of the deployment
 	// listed last. Among a deployment's workers, give up the one with the least
 	// to do, then the least reliable one, then the slowest one. A worker goes
-	// only if the load fits without it.
-	var victim *member
-	if total > max(m.MinWorkers, min(len(d.leases), 1)) {
-		if surplus(f.cfg.Scaling, d, capacity, 0) && (len(ready) > 0 || d.interactiveCount+d.batchCount == 0) {
-			for _, w := range f.workers {
-				if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle &&
-					(victim == nil || rank(m, w) > rank(m, victim)) {
-					victim = w
-				}
+	// only if the load of the callers who may use it fits without it, and if
+	// MIN_WORKERS stays met.
+	index := func(dep string) int {
+		return slices.IndexFunc(deps, func(x supply) bool { return !x.fixed && x.name == dep })
+	}
+	base := minimum(deps)
+	low := 0
+	for _, s := range deps {
+		if base(s) {
+			low += s.ready + s.pending
+		}
+	}
+	aboveMin := func(at int) bool {
+		if at < 0 {
+			return total > m.MinWorkers
+		}
+		return !base(deps[at]) || low > m.MinWorkers
+	}
+	// A worker is held while callers who may use it want the model: holdAt
+	// is when they last did.
+	holdAt := func(at int) time.Time {
+		var t time.Time
+		for _, d := range ds {
+			if d.wanted && (at < 0 || d.may(deps[at])) && d.wantedAt.After(t) {
+				t = d.wantedAt
 			}
 		}
-		if victim == nil {
-			sort.Slice(ready, func(i, j int) bool {
-				a, b := ready[i], ready[j]
-				if ra, rb := rank(m, f.workers[a.ID]), rank(m, f.workers[b.ID]); ra != rb {
-					return ra > rb
-				}
-				if a.Inflight != b.Inflight {
-					return a.Inflight < b.Inflight
-				}
-				if a.Reliable != b.Reliable {
-					return b.Reliable
-				}
-				return a.Speed < b.Speed
-			})
-			for _, s := range ready {
-				if w := f.workers[s.ID]; w != nil && surplus(f.cfg.Scaling, d, capacity, s.Speed) {
-					victim = w
-					break
-				}
+		return t
+	}
+	// queuedFor counts the requests waiting that may use a worker of deps[at].
+	queuedFor := func(at int) int {
+		n := 0
+		for _, d := range ds {
+			if at < 0 || d.may(deps[at]) {
+				n += d.interactiveCount + d.batchCount
+			}
+		}
+		return n
+	}
+	// ok reports whether a worker of deps[at] may go now, with after the
+	// capacity in service without it. A worker that may go but for being
+	// held is noted, so that the surplus keeps counting.
+	held := false
+	ok := func(at int, after []float64) bool {
+		if !aboveMin(at) || !spare(f.cfg.Scaling, ds, deps, inService, after, at) {
+			return false
+		}
+		if now.Sub(holdAt(at)) < f.cfg.Scaling.IdleTimeout.D() {
+			held = true
+			return false
+		}
+		return true
+	}
+	var victim *member
+	for _, w := range f.workers {
+		if w.Model == m.Name && !w.removing && w.conn == nil && w.job.State == pool.Idle &&
+			(victim == nil || rank(m, w) > rank(m, victim)) {
+			if at := index(w.Deployment); (len(ready) > 0 || queuedFor(at) == 0) && ok(at, inService) {
+				victim = w
 			}
 		}
 	}
 	if victim == nil {
+		sort.Slice(ready, func(i, j int) bool {
+			a, b := ready[i], ready[j]
+			if ra, rb := rank(m, f.workers[a.ID]), rank(m, f.workers[b.ID]); ra != rb {
+				return ra > rb
+			}
+			if a.Inflight != b.Inflight {
+				return a.Inflight < b.Inflight
+			}
+			if a.Reliable != b.Reliable {
+				return b.Reliable
+			}
+			return a.Speed < b.Speed
+		})
+		for _, s := range ready {
+			w := f.workers[s.ID]
+			if w == nil {
+				continue
+			}
+			at := index(s.Key.Deployment)
+			after := slices.Clone(inService)
+			if at >= 0 {
+				after[at] -= s.Speed
+			}
+			if ok(at, after) {
+				victim = w
+				break
+			}
+		}
+	}
+	if victim == nil && !held {
 		delete(f.surplus, m.Name)
 		return
 	}
-	since, ok := f.surplus[m.Name]
-	if !ok {
+	since, found := f.surplus[m.Name]
+	if !found {
 		f.surplus[m.Name] = now
 		return
 	}
-	if d.fellBack.After(since) {
-		since = d.fellBack
+	if victim == nil {
+		return
+	}
+	if t := holdAt(index(victim.Deployment)); t.After(since) {
+		since = t
 	}
 	if now.Sub(since) < f.cfg.Scaling.IdleTimeout.D() {
 		return

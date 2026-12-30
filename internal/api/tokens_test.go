@@ -273,7 +273,7 @@ func TestWarmSaysStarting(t *testing.T) {
 		seconds   float64
 		want      string
 	}{{true, 60, "starting"}, {false, 60, "cold"}, {true, 0, "cold"}} {
-		e.s.WillStart = func(string) bool { return x.willStart }
+		e.s.WillStart = func(string, config.Access) bool { return x.willStart }
 		w := e.do(e.api, http.MethodPost, "/v1/models/big/warm", map[string]any{"seconds": x.seconds}, "Authorization", "Bearer "+secret)
 		var v warmResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || v.Availability.State != x.want {

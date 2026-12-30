@@ -71,6 +71,17 @@ func (c Caller) MayWarm(m *config.Model) bool {
 	return matches(c.warm, m) && matches(c.models, m)
 }
 
+// Vouched reports whether a token or key vouches for the caller's User, so
+// that it may match a deployment's allowed users. An anonymous caller, or one
+// of any other kind, names itself.
+func (c Caller) Vouched() bool { return c.Kind == User || c.Kind == Gateway || c.Kind == KeyFile }
+
+// Access returns what the caller may use of m's restricted deployments:
+// those that allow its gateway, or its User if vouched for.
+func (c Caller) Access(m *config.Model) config.Access {
+	return m.Access(c.User, c.Gateway, c.Vouched())
+}
+
 func matches(patterns []string, m *config.Model) bool {
 	for _, p := range patterns {
 		if p == "*" || p == m.Name || slices.Contains(m.Aliases, p) {

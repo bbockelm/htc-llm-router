@@ -624,3 +624,37 @@ func TestPublicHardware(t *testing.T) {
 		t.Errorf("gpus = %q, want %q", got, want)
 	}
 }
+
+// The page counts a model's open deployments if it has any, and never names
+// who a restricted one allows.
+func TestPublicRestricted(t *testing.T) {
+	now := time.Now()
+	lab := func() *config.Deployment {
+		d := deployment("lab", 1, "Lab GPU", time.Minute)
+		d.AllowedUsers = []string{"alice"}
+		return d
+	}
+	ms := []*config.Model{
+		{Name: "mixed", MaxWorkers: 2, Deployments: []*config.Deployment{lab(), deployment("shared", 1, "Shared GPU", 8*time.Minute)}},
+		{Name: "private", MaxWorkers: 1, Deployments: []*config.Deployment{lab()}},
+	}
+	var members []fleet.Member
+	s := publicServer(t, now, ms, members, nil)
+	for _, m := range ms {
+		s.Sched.AddWorker(&sched.Worker{ID: m.Name + "-lab", Key: perf.Key{Hardware: "Lab GPU", Model: m.Name, Deployment: "lab"}, Slots: 4, KVBlocks: 10})
+	}
+	got, err := s.BuildPublic(t.Context(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed, private := got.Models[0], got.Models[1]
+	if mixed.State != "asleep" || mixed.CopiesReady != 0 || strings.Join(mixed.GPUs, ",") != "Shared GPU" || mixed.Startup == nil || *mixed.Startup != 480 {
+		t.Errorf("mixed: %+v", mixed)
+	}
+	if private.State != "ready" || private.CopiesReady != 1 || strings.Join(private.GPUs, ",") != "Lab GPU" {
+		t.Errorf("private: %+v", private)
+	}
+	if b, _ := json.Marshal(got); bytes.Contains(b, []byte("alice")) {
+		t.Errorf("the page names alice: %s", b)
+	}
+}

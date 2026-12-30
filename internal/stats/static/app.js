@@ -191,6 +191,14 @@
 		return what + " from " + when(d.window_start) + " to now.";
 	}
 
+	// allowed names who may use a deployment.
+	function allowed(d) {
+		const parts = [];
+		if (d.allowed_users) parts.push("Users " + d.allowed_users.join(", "));
+		if (d.allowed_gateways) parts.push("Gateways " + d.allowed_gateways.join(", "));
+		return parts.length ? parts.join("; ") : "Everyone";
+	}
+
 	function status(text) {
 		const s = el("span", "status", text);
 		if (text === "In service") s.classList.add("good");
@@ -242,6 +250,7 @@
 			{ label: "Being removed", value: (d) => d.workers.removing, num: true },
 			{ label: "Most workers", value: (d) => (d.fixed ? null : d.max_workers), num: true },
 			{ label: "Slots each", value: (d) => d.slots, num: true },
+			{ label: "Allowed", value: (d) => allowed(d), wrap: true },
 			{ label: "Usual startup", value: (d) => (d.fixed ? null : d.usual_startup_seconds),
 				text: (d) => (d.fixed ? "Fixed address" : secs(d.usual_startup_seconds) + (d.startup_measured ? "" : " (not measured yet)")), num: true },
 		], { search: $("deps-filter") });
