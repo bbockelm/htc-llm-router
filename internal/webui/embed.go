@@ -17,8 +17,5 @@ func embedded() fs.FS {
 	if err != nil {
 		panic(err) // the embedded tree is fixed at build time
 	}
-	if _, err := fs.Stat(sub, "ui/index.html"); err != nil {
-		return placeholder
-	}
-	return sub
+	return orPlaceholder(sub)
 }

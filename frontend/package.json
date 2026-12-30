@@ -3,8 +3,8 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "dev:public": "UI_PAGE=public next dev",
+    "dev": "next dev -H 127.0.0.1",
+    "dev:public": "UI_PAGE=public next dev -H 127.0.0.1",
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",

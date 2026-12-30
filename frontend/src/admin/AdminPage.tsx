@@ -101,7 +101,8 @@ export function AdminPage() {
           <UsageTab d={d} />
         </section>
         <section className="panel" id="access" role="tabpanel" aria-labelledby="tab-access" hidden={tab !== 'access'}>
-          {tab === 'access' && <AccessTab models={modelNames} />}
+          {/* Kept while hidden, so that a new token's secret outlasts a look at another tab. */}
+          <AccessTab models={modelNames} active={tab === 'access'} />
         </section>
       </main>
     </>

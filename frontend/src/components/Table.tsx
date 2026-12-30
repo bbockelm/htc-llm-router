@@ -29,6 +29,8 @@ interface Props<T> {
   label?: string;
 }
 
+const count = (n: number) => (n === 1 ? '1 row' : `${n} rows`);
+
 function cellText<T>(c: Column<T>, r: T): string {
   if (c.text) return c.text(r);
   const v = c.value(r);
@@ -112,7 +114,7 @@ export function Table<T>({
       </div>
       {showCount && rows.length > 0 && (
         <p className="count">
-          {shown.length === rows.length ? `${rows.length} rows` : `${shown.length} of ${rows.length} rows`}
+          {shown.length === rows.length ? count(rows.length) : `${shown.length} of ${count(rows.length)}`}
         </p>
       )}
     </>

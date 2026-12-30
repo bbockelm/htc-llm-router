@@ -96,6 +96,7 @@ function ModelCard({ m, d }: { m: Model; d: Stats }) {
     () => s.t.map((t, i) => ({ t, r: s.requests_per_minute[i], f: s.ttft_p50_seconds[i], q: s.queued[i] })),
     [s],
   );
+  const [q, setQ] = useState('');
   return (
     <div className="card">
       <div className="card-head">
@@ -113,7 +114,12 @@ function ModelCard({ m, d }: { m: Model; d: Stats }) {
       <HowToReadChart />
       <details className="numbers">
         <summary>Show the numbers</summary>
-        <Table rows={rows} columns={seriesColumns} rowKey={(r) => String(r.t)} desc empty="No samples yet." />
+        <div className="filters">
+          <input type="search" placeholder="Filter times" aria-label={`Filter ${m.name} numbers`} value={q}
+            onChange={(e) => setQ(e.target.value)} />
+        </div>
+        <Table rows={rows} columns={seriesColumns} rowKey={(r) => String(r.t)} search={q} desc showCount
+          empty="No samples yet." label={`${m.name} over time`} />
       </details>
     </div>
   );

@@ -77,8 +77,10 @@ npm run dev:public   # the public page, at http://localhost:3000/public/
 ```
 
 The pages reload as you edit them and read their data from the router's admin
-listener at `ROUTER_ADMIN_URL` (default `http://127.0.0.1:9090`). `make ui-check`
-lints, type-checks and tests them.
+listener at `ROUTER_ADMIN_URL` (default `http://127.0.0.1:9090`). The dev server
+listens on 127.0.0.1 only: it passes token management through to the router.
+`make ui-check` lints, type-checks and tests them. `go test -tags embed_frontend`
+needs the pages built first, with `make ui`.
 
 ## Data
 

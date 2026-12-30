@@ -41,11 +41,25 @@ type Pages struct {
 	policies map[string]string
 }
 
-// Default returns the pages in this binary.
+// orPlaceholder is fsys if it holds both pages, and otherwise the placeholder.
+func orPlaceholder(fsys fs.FS) fs.FS {
+	for _, name := range []string{"ui/index.html", "public/index.html"} {
+		if _, err := fs.Stat(fsys, name); err != nil {
+			return placeholder
+		}
+	}
+	return fsys
+}
+
+// Default returns the pages in this binary, or the placeholder if they
+// cannot be read.
 func Default() *Pages {
 	p, err := Load(embedded())
 	if err != nil {
-		panic(err) // the embedded tree is fixed at build time
+		p, err = Load(placeholder)
+		if err != nil {
+			panic(err) // the placeholder is fixed at build time
+		}
 	}
 	return p
 }
@@ -135,9 +149,20 @@ func (p *Pages) Policy(name string) string {
 }
 
 // Admin serves the admin page's tree, under the prefix the caller strips.
+// A directory without an index page is not listed.
 func (p *Pages) Admin() http.Handler {
 	files := http.FileServerFS(p.ui)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if name == "" {
+			name = "."
+		}
+		if st, err := fs.Stat(p.ui, name); err == nil && st.IsDir() {
+			if _, err := fs.Stat(p.ui, path.Join(name, "index.html")); err != nil {
+				http.NotFound(w, r)
+				return
+			}
+		}
 		p.headers(w, "ui", r.URL.Path)
 		files.ServeHTTP(w, r)
 	})

@@ -122,4 +122,27 @@ describe('AccessTab', () => {
     expect(screen.queryByRole('button', { name: 'Create token' })).not.toBeInTheDocument();
     await act(async () => {});
   });
+
+  it('will not make a token that never ends from blank days', async () => {
+    const calls = mockFetch({
+      'GET /admin/tokens': () => json({ tokens: [] }),
+      'GET /admin/leases': () => json({ leases: [] }),
+      'POST /admin/tokens': () => json({ secret: 'htcllm_X', token: { ...fresh, kind: 'user', user: 'alice' } }, 201),
+    });
+    const user = userEvent.setup();
+    renderWithQuery(<AccessTab models={['fake']} />);
+    await user.type(screen.getByLabelText('User'), 'alice');
+    await user.selectOptions(screen.getByLabelText('Expires'), 'other');
+    const create = screen.getByRole('button', { name: 'Create token' });
+    expect(create).toBeDisabled();
+    expect(screen.getByText('Enter a number of days above zero.')).toBeInTheDocument();
+    await user.type(screen.getByLabelText('Days'), '0');
+    expect(create).toBeDisabled();
+    await user.clear(screen.getByLabelText('Days'));
+    await user.type(screen.getByLabelText('Days'), '2');
+    expect(create).toBeEnabled();
+    await user.click(create);
+    await screen.findByText('htcllm_X');
+    expect(calls.find((c) => c.method === 'POST')?.body).toMatchObject({ expires_in: 2 * 86400 });
+  });
 });

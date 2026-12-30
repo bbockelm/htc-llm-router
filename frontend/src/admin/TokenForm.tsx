@@ -47,6 +47,9 @@ export function TokenForm({ models, onCreate }: Props) {
   };
 
   const warmable = warmChoices(f, models);
+  // Other needs a number of days; blank is not never.
+  const days = Number(f.expiresDays);
+  const daysBad = expiry === 'other' && (f.expiresDays.trim() === '' || !Number.isFinite(days) || days <= 0);
   return (
     <form className="token-form" onSubmit={submit} aria-label="New token">
       <label>Kind
@@ -101,7 +104,7 @@ export function TokenForm({ models, onCreate }: Props) {
             value={expiry}
             onChange={(e) => {
               setExpiry(e.target.value);
-              if (e.target.value !== 'other') set({ expiresDays: e.target.value });
+              set({ expiresDays: e.target.value === 'other' ? '' : e.target.value });
             }}
           >
             {EXPIRY.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
@@ -109,8 +112,8 @@ export function TokenForm({ models, onCreate }: Props) {
           </select>
           {expiry === 'other' && (
             <label className="pair">
-              <input type="number" min="0" step="any" aria-label="Days" value={f.expiresDays}
-                onChange={(e) => set({ expiresDays: e.target.value })} />
+              <input type="number" min="0" step="any" aria-label="Days" value={f.expiresDays} required
+                aria-invalid={daysBad} onChange={(e) => set({ expiresDays: e.target.value })} />
               days
             </label>
           )}
@@ -119,7 +122,8 @@ export function TokenForm({ models, onCreate }: Props) {
       <label>Note
         <input type="text" value={f.note} onChange={(e) => set({ note: e.target.value })} maxLength={256} autoComplete="off" />
       </label>
-      <button type="submit" disabled={busy}>Create token</button>
+      <button type="submit" disabled={busy || daysBad}>Create token</button>
+      {daysBad && <span className="error">Enter a number of days above zero.</span>}
       {error && <span className="error" role="alert">{error}</span>}
     </form>
   );

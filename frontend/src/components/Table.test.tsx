@@ -32,4 +32,9 @@ describe('Table', () => {
     await user.click(screen.getByRole('button', { name: 'Show all' }));
     expect(clear).toHaveBeenCalled();
   });
+
+  it('counts one row as a row', () => {
+    render(<Table rows={[rows[0]]} columns={cols} rowKey={(r) => r.name} showCount />);
+    expect(screen.getByText('1 row')).toBeInTheDocument();
+  });
 });

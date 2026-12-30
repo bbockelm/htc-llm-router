@@ -34,10 +34,12 @@ const leaseColumns: Column<Lease>[] = [
   { label: 'Ends', value: (l) => l.until, text: (l) => when(l.until) },
 ];
 
-export function AccessTab({ models }: { models: string[] }) {
+// AccessTab reads tokens and leases while active, again each time it becomes
+// active.
+export function AccessTab({ models, active = true }: { models: string[]; active?: boolean }) {
   const qc = useQueryClient();
-  const tokens = useQuery({ queryKey: ['tokens'], queryFn: listTokens });
-  const leases = useQuery({ queryKey: ['leases'], queryFn: listLeases });
+  const tokens = useQuery({ queryKey: ['tokens'], queryFn: listTokens, enabled: active });
+  const leases = useQuery({ queryKey: ['leases'], queryFn: listLeases, enabled: active });
   const [secret, setSecret] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [state, setState] = useState<TokenState | ''>('active');
