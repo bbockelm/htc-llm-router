@@ -59,6 +59,9 @@ func run() error {
 		return err
 	}
 	if *check {
+		if err := router.Check(cfg); err != nil {
+			return err
+		}
 		for _, w := range cfg.Warnings {
 			fmt.Println("warning:", w)
 		}

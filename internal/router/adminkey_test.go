@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -104,5 +105,43 @@ func TestAdminKeyFileMustHoldKeys(t *testing.T) {
 		t.Error("missing file: the router started")
 	} else if !strings.Contains(err.Error(), "LLM_ROUTER_ADMIN_KEY_FILE") {
 		t.Error(err)
+	}
+}
+
+// TestCheckReadsAdminKeyFile: -check fails as startup would, without showing a
+// key.
+func TestCheckReadsAdminKeyFile(t *testing.T) {
+	good, empty, comments, colon := "# proxy\nadmin-sesame\n", "", "# none yet\n\n", "good-key\nhas:colon\n"
+	cfg, _ := configure(t, opts{maxWorkers: 1, slots: 1, adminKeys: &good})
+	if err := Check(cfg); err != nil {
+		t.Errorf("good: %v", err)
+	}
+	unreadable := filepath.Join(t.TempDir(), "unreadable")
+	if err := os.WriteFile(unreadable, []byte(good), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	for name, keys := range map[string]*string{"empty": &empty, "comments": &comments, "colon": &colon, "missing": nil, "unreadable": nil} {
+		cfg, _ := configure(t, opts{maxWorkers: 1, slots: 1, adminKeys: keys})
+		switch name {
+		case "missing":
+			cfg.API.AdminKeyFile = filepath.Join(t.TempDir(), "missing")
+		case "unreadable":
+			if f, err := os.Open(unreadable); err == nil { //nolint:gosec // the test made it; readable only as root
+				_ = f.Close()
+				continue
+			}
+			cfg.API.AdminKeyFile = unreadable
+		}
+		err := Check(cfg)
+		if err == nil || !strings.Contains(err.Error(), "LLM_ROUTER_ADMIN_KEY_FILE") {
+			t.Errorf("%s: %v", name, err)
+		} else if strings.Contains(err.Error(), "sesame") ||
+			strings.Contains(err.Error(), "good-key") || strings.Contains(err.Error(), "has:colon") {
+			t.Errorf("%s: the error shows a key: %v", name, err)
+		}
+	}
+	cfg, _ = configure(t, opts{maxWorkers: 1, slots: 1})
+	if err := Check(cfg); err != nil {
+		t.Errorf("no key file: %v", err)
 	}
 }

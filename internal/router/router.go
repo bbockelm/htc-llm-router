@@ -91,11 +91,9 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 	} else if !cfg.API.RequireToken {
 		log.Warn("api.key_file is not set: anyone who can connect can use any user name")
 	}
-	var adminKeys []string
-	if cfg.API.AdminKeyFile != "" {
-		if adminKeys, err = api.LoadAdminKeys(cfg.API.AdminKeyFile); err != nil {
-			return nil, fmt.Errorf("LLM_ROUTER_ADMIN_KEY_FILE: %w", err)
-		}
+	adminKeys, err := loadAdminKeys(cfg)
+	if err != nil {
+		return nil, err
 	}
 	token := ""
 	if f := cfg.Workers.CCB.WorkerTokenFile; f != "" {
@@ -319,6 +317,25 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 		cleanup()
 	}()
 	return r, nil
+}
+
+// Check reads the files the router reads at startup that -check can check
+// without starting it: LLM_ROUTER_ADMIN_KEY_FILE.
+func Check(cfg *config.Config) error {
+	_, err := loadAdminKeys(cfg)
+	return err
+}
+
+// loadAdminKeys reads LLM_ROUTER_ADMIN_KEY_FILE, if it is set.
+func loadAdminKeys(cfg *config.Config) ([]string, error) {
+	if cfg.API.AdminKeyFile == "" {
+		return nil, nil
+	}
+	keys, err := api.LoadAdminKeys(cfg.API.AdminKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("LLM_ROUTER_ADMIN_KEY_FILE: %w", err)
+	}
+	return keys, nil
 }
 
 // Publish adds the router's state to its collector ad.

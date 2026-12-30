@@ -6,7 +6,8 @@ file named by `-config`. Everything HTCondor configuration allows works: macros,
 `include`, `if`, `@=` values, `LLM_ROUTER.<knob>` and `_CONDOR_<knob>`. With
 `-local-name NAME`, `NAME.<knob>` and `LLM_ROUTER.NAME.<knob>` come first.
 
-`htc-llm-router -check` validates the configuration and names knobs that start
+`htc-llm-router -check` validates the configuration, reads
+`LLM_ROUTER_ADMIN_KEY_FILE`, and names knobs that start
 with `LLM_ROUTER_`, `LLM_MODEL_` or `LLM_DEPLOYMENT_` but are not read, which is
 usually a misspelling. It also warns of a model whose deployments are all
 [restricted](#restricted-deployments), of `ALLOWED_USERS` with neither

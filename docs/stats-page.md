@@ -94,7 +94,9 @@ npm run dev:public   # the public page, at http://localhost:3000/public/
 The pages reload as you edit them and read their data from the router's admin
 listener at `ROUTER_ADMIN_URL` (default `http://127.0.0.1:9090`). For a router
 with `LLM_ROUTER_ADMIN_KEY_FILE`, set `ROUTER_ADMIN_KEY` to one of its keys; the
-dev server sends it as the bearer credential on the requests it passes through.
+dev server sends it as the bearer credential on requests for the stats page's
+data and `/admin/`, when reached at `localhost`, `127.0.0.1` or `[::1]`. The
+public page's requests never carry it.
 The dev server listens on 127.0.0.1 only: it passes token management through to
 the router.
 `make ui-check` lints, type-checks and tests them. `go test -tags embed_frontend`
