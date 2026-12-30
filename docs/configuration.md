@@ -44,9 +44,12 @@ Types:
 | `LLM_ROUTER_PRIORITY_HEADER` | `X-HTC-Priority` | Header with `interactive` or `batch`. Of several values, the least urgent wins |
 | `LLM_ROUTER_DEFAULT_PRIORITY` | `interactive` | |
 | `LLM_ROUTER_MAX_BODY_BYTES` | 67108864 | number |
-| `LLM_ROUTER_KEEPALIVE` | 15 | seconds. Silence before a waiting stream gets SSE comments |
+| `LLM_ROUTER_KEEPALIVE` | 15 | seconds. Silence before a waiting stream gets SSE comments, and between comments on a [public event stream](public-status.md#waiting-for-a-model) |
 | `LLM_ROUTER_MAX_ATTEMPTS` | 4 | Workers one request may be tried on |
 | `LLM_ROUTER_USER_METRICS` | true | Publish series with a `user` label |
+| `LLM_ROUTER_PUBLIC_WAITERS` | 1000 | number. [Public event streams and waits](public-status.md#waiting-for-a-model) open at once; more are refused with 503 |
+| `LLM_ROUTER_PUBLIC_WAIT_TIMEOUT` | 50 | seconds. Longest a public wait blocks. Keep it below the ingress's read timeout, 60 s for ingress-nginx |
+| `LLM_ROUTER_PUBLIC_STREAM_MAX` | 1800 | seconds. A public event stream is closed after this; clients reconnect |
 
 ## Under condor_master
 

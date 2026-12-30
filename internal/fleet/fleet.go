@@ -824,6 +824,19 @@ func (f *Fleet) WillStart(model string, access config.Access) bool {
 	return slices.ContainsFunc(f.plan(m, time.Now()).add, func(name string) bool { return access.May(m.OnlyFor(name)) })
 }
 
+// Triggered reports whether the scaler is bringing up a worker of the model on
+// a deployment that counts says to count: one is on its way, or the load of
+// any callers, warm leases included, calls for one. It does not say whether
+// one is ready, and it does not run the scaler.
+func (f *Fleet) Triggered(model string, counts func(deployment string) bool) bool {
+	m := f.cfg.Model(model)
+	if m == nil {
+		return false
+	}
+	p := f.plan(m, time.Now())
+	return triggered(f.cfg.Scaling, m.MinWorkers, m.MaxWorkers, p.ds, p.deps, counts)
+}
+
 // demands splits a model's load and warm leases by the callers' access to its
 // restricted deployments. Callers who may not use the model at all want
 // nothing of it.

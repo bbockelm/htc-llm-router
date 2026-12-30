@@ -267,3 +267,23 @@ func jobs(d demand, deps []supply) int {
 	}
 	return n
 }
+
+// triggered reports whether the scaler is bringing up a worker on a deployment
+// that counts says to count: a job is on its way there, or grow would add one
+// there for any of the demands. A deployment held back after a failure counts
+// as open, since the scaler tries it again once the backoff ends. A nil counts
+// counts every deployment.
+func triggered(c config.Scaling, minWorkers, maxWorkers int, ds []demand, deps []supply, counts func(deployment string) bool) bool {
+	if counts == nil {
+		counts = func(string) bool { return true }
+	}
+	open := make([]supply, len(deps))
+	for i, s := range deps {
+		if !s.fixed && s.pending > 0 && counts(s.name) {
+			return true
+		}
+		s.blocked = false
+		open[i] = s
+	}
+	return slices.ContainsFunc(grow(c, minWorkers, maxWorkers, ds, open), counts)
+}
