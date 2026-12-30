@@ -59,13 +59,16 @@ type opts struct {
 	extra  string
 }
 
-func freeAddr(t *testing.T) string {
+// listenLocal is a listener on a port the system picks, open until the test
+// ends, for the router to serve workers on.
+func listenLocal(t *testing.T) net.Listener {
+	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = l.Close() }()
-	return l.Addr().String()
+	t.Cleanup(func() { _ = l.Close() })
+	return l
 }
 
 func start(t *testing.T, o opts) *env {
@@ -75,7 +78,8 @@ func start(t *testing.T, o opts) *env {
 		t.Fatal(err)
 	}
 	platform := runtime.GOOS + "/" + runtime.GOARCH
-	addr := freeAddr(t)
+	workers := listenLocal(t)
+	addr := workers.Addr().String()
 	engine := o.engine
 	if engine == "" {
 		engine = fmt.Sprintf("%s -listen 127.0.0.1:{{.Port}} -slots {{.Slots}} -decode %g -prefill 20000 -load 200ms",
@@ -117,7 +121,7 @@ LLM_DEPLOYMENT_fake_ENGINE_CONTINUATION = %s
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := Start(t.Context(), cfg, testLogger(t))
+	r, err := startOn(t.Context(), cfg, testLogger(t), workers)
 	if err != nil {
 		t.Fatal(err)
 	}

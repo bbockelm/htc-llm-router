@@ -3,9 +3,11 @@ package router
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -24,7 +26,6 @@ func TestUnderMaster(t *testing.T) {
 		t.Skip("starts an HTCondor pool")
 	}
 	platform := runtime.GOOS + "/" + runtime.GOARCH
-	api := freeAddr(t)
 	h := htcondor.SetupCondorHarnessWithConfig(t, "")
 	if err := h.WaitForSchedd(60 * time.Second); err != nil {
 		t.Fatal(err)
@@ -43,7 +44,7 @@ DC_DAEMON_LIST = + LLM_ROUTER
 LLM_ROUTER = %s
 LLM_ROUTER.COLLECTOR_HOST = %s
 LLM_ROUTER_UPDATE_INTERVAL = 2
-LLM_ROUTER_API_LISTEN = %s
+LLM_ROUTER_API_LISTEN = 127.0.0.1:0
 LLM_ROUTER_METRICS_LISTEN = 127.0.0.1:0
 LLM_ROUTER_WORKER_LISTEN = 127.0.0.1:0
 LLM_ROUTER_WORKER_ADVERTISE = 127.0.0.1:1
@@ -53,7 +54,7 @@ LLM_MODEL_test_NAME = test-model
 LLM_MODEL_test_DEPLOYMENTS = fake
 LLM_DEPLOYMENT_test_fake_PLATFORM = %s
 LLM_DEPLOYMENT_test_fake_ENGINE_COMMAND = /bin/true
-`, testbin.Path(t, "htc-llm-router"), collector, api, platform, testbin.Path(t, "htc-llm-worker"), platform)
+`, testbin.Path(t, "htc-llm-router"), collector, platform, testbin.Path(t, "htc-llm-worker"), platform)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -94,11 +95,26 @@ LLM_DEPLOYMENT_test_fake_ENGINE_COMMAND = /bin/true
 	}
 
 	condor("condor_reconfig")
-	want := fmt.Sprintf(`http://%s/v1 { "test-model" } cold`, api)
-	wait("router ad", func() bool { return strings.Contains(ad(), want) })
-	if got := ad(); !strings.HasPrefix(got, "llm_router@") {
-		t.Errorf("ad: %q", got)
+	// The router picks its API port; the ad gives the address it listens on.
+	adRE := regexp.MustCompile(`^llm_router@\S+ (http://127\.0\.0\.1:\d+/v1) \{ "test-model" \} cold$`)
+	var url string
+	wait("router ad", func() bool {
+		m := adRE.FindStringSubmatch(strings.TrimSpace(ad()))
+		if m != nil {
+			url = m[1]
+		}
+		return m != nil
+	})
+	want := url + ` { "test-model" } cold`
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url+"/models", nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("the advertised URL does not answer: %v", err)
+	}
+	_ = resp.Body.Close()
 	log := func() string {
 		b, _ := os.ReadFile(filepath.Join(h.GetLogDir(), "LlmRouterLog"))
 		return string(b)
