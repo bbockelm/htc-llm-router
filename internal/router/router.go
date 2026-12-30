@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -89,6 +90,10 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 		}
 	} else if !cfg.API.RequireToken {
 		log.Warn("api.key_file is not set: anyone who can connect can use any user name")
+	}
+	adminKeys, err := loadAdminKeys(cfg)
+	if err != nil {
+		return nil, err
 	}
 	token := ""
 	if f := cfg.Workers.CCB.WorkerTokenFile; f != "" {
@@ -175,7 +180,17 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 	ui := &stats.Server{Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Members: fl.Members, Outlook: fl.Outlook, Triggered: fl.Triggered, Auth: authn,
 		Metrics: met, Store: st, Log: log, Started: srv.Started}
 	ui.Register(admin)
-	ui.RegisterPublic(admin)
+	adminH := http.Handler(admin)
+	if len(adminKeys) > 0 {
+		// Only /public/ is served without a key.
+		public, top := http.NewServeMux(), http.NewServeMux()
+		ui.RegisterPublic(public)
+		top.Handle("/public/", public)
+		top.Handle("/", api.RequireAdminKey(adminKeys, admin))
+		adminH = top
+	} else {
+		ui.RegisterPublic(admin)
+	}
 
 	r := &Router{srv: srv, stop: stop, done: make(chan struct{})}
 	failed := make(chan error, 8)
@@ -193,7 +208,7 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 
 	var lc net.ListenConfig
 	listen := func(addr string) (net.Listener, error) {
-		l, err := lc.Listen(ctx, "tcp", addr)
+		l, err := lc.Listen(ctx, network(addr), addr)
 		if err == nil {
 			closers = append(closers, func() { _ = l.Close() })
 		}
@@ -258,7 +273,7 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 
 	// Requests may take as long as they like; only the headers are hurried.
 	apiS := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
-	adminS := &http.Server{Handler: admin, ReadHeaderTimeout: 15 * time.Second}
+	adminS := &http.Server{Handler: adminH, ReadHeaderTimeout: 15 * time.Second}
 	go func() {
 		var err error
 		if cfg.API.TLSCert != "" {
@@ -304,8 +319,40 @@ func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, worker
 	return r, nil
 }
 
+// Check reads the files the router reads at startup that -check can check
+// without starting it: LLM_ROUTER_ADMIN_KEY_FILE.
+func Check(cfg *config.Config) error {
+	_, err := loadAdminKeys(cfg)
+	return err
+}
+
+// loadAdminKeys reads LLM_ROUTER_ADMIN_KEY_FILE, if it is set.
+func loadAdminKeys(cfg *config.Config) ([]string, error) {
+	if cfg.API.AdminKeyFile == "" {
+		return nil, nil
+	}
+	keys, err := api.LoadAdminKeys(cfg.API.AdminKeyFile)
+	if err != nil {
+		return nil, fmt.Errorf("LLM_ROUTER_ADMIN_KEY_FILE: %w", err)
+	}
+	return keys, nil
+}
+
 // Publish adds the router's state to its collector ad.
 func (r *Router) Publish(ad *classad.ClassAd) { r.srv.Publish(ad, r.URL) }
+
+// network is "tcp4" for an address whose host is an IPv4 address, such as
+// 0.0.0.0:9090, so that it listens on IPv4 only, and "tcp" otherwise.
+func network(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "tcp"
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
+		return "tcp4"
+	}
+	return "tcp"
+}
 
 // apiURL is the API's address as a client elsewhere would write it.
 func apiURL(listen string, tls bool, h *hconfig.Config) string {

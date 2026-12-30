@@ -6,11 +6,14 @@ file named by `-config`. Everything HTCondor configuration allows works: macros,
 `include`, `if`, `@=` values, `LLM_ROUTER.<knob>` and `_CONDOR_<knob>`. With
 `-local-name NAME`, `NAME.<knob>` and `LLM_ROUTER.NAME.<knob>` come first.
 
-`htc-llm-router -check` validates the configuration and names knobs that start
+`htc-llm-router -check` validates the configuration, reads
+`LLM_ROUTER_ADMIN_KEY_FILE`, and names knobs that start
 with `LLM_ROUTER_`, `LLM_MODEL_` or `LLM_DEPLOYMENT_` but are not read, which is
 usually a misspelling. It also warns of a model whose deployments are all
-[restricted](#restricted-deployments), and of `ALLOWED_USERS` with neither
-`LLM_ROUTER_API_KEY_FILE` nor `LLM_ROUTER_REQUIRE_TOKEN`.
+[restricted](#restricted-deployments), of `ALLOWED_USERS` with neither
+`LLM_ROUTER_API_KEY_FILE` nor `LLM_ROUTER_REQUIRE_TOKEN`, and of a
+`LLM_ROUTER_METRICS_LISTEN` that is not loopback only without
+`LLM_ROUTER_ADMIN_KEY_FILE`.
 
 Types:
 
@@ -32,7 +35,8 @@ Types:
 | `LLM_ROUTER_POOL` | `htcondor` | `local` runs workers as processes on this machine, for development |
 | `LLM_ROUTER_API_LISTEN` | `127.0.0.1:8080` | Client API |
 | `LLM_ROUTER_API_URL` | `http://<host>:<port>/v1` from `API_LISTEN`, with `FULL_HOSTNAME` for a wildcard address | Where clients reach the API, for the collector ad |
-| `LLM_ROUTER_METRICS_LISTEN` | `127.0.0.1:9090` | `/metrics`, `/status`, the [stats page](stats-page.md) and the [public status page](public-status.md). Keep it private, apart from `/public/`: the stats page names users |
+| `LLM_ROUTER_METRICS_LISTEN` | `127.0.0.1:9090` | `/metrics`, `/status`, the [stats page](stats-page.md), the token and lease admin API under `/admin/`, and the [public status page](public-status.md). Keep it private, apart from `/public/`, or set `ADMIN_KEY_FILE`: the stats page names users |
+| `LLM_ROUTER_ADMIN_KEY_FILE` | | path. Keys for the admin listener, one per line; blank lines and lines starting with `#` are skipped, and a key may not contain `:`. With it, every request to the admin listener except those under `/public/` needs `Authorization: Bearer <key>`, or HTTP Basic credentials with the key as the password and any user name, and is otherwise refused with 401. `/metrics`, `/status`, `/admin/`, `/ui/` and `/` all need a key. An empty or unreadable file stops the router at startup. The file is read once, at startup |
 | `LLM_ROUTER_API_TLS_CERT`, `_API_TLS_KEY` | | path. Serve the client API over TLS |
 | `LLM_ROUTER_API_KEY_FILE` | | path. Bearer keys the front end presents, one per line. A request with one is a gateway's, named `key-file`, and names its user in the user headers. With it, requests need a key or an [API token](../README.md#api-tokens) |
 | `LLM_ROUTER_REQUIRE_TOKEN` | false | Refuse requests without an API token or a key from `API_KEY_FILE`. Without this or `API_KEY_FILE`, anyone who can connect can use any user name |
@@ -50,6 +54,10 @@ Types:
 | `LLM_ROUTER_PUBLIC_WAITERS` | 1000 | number. [Public event streams and waits](public-status.md#waiting-for-a-model) open at once, for the whole router; more are refused with 503. 0 turns both endpoints off |
 | `LLM_ROUTER_PUBLIC_WAIT_TIMEOUT` | 50 | seconds. Longest a public wait blocks. Keep it below the ingress's read timeout, 60 s for ingress-nginx |
 | `LLM_ROUTER_PUBLIC_STREAM_MAX` | 1800 | seconds. A public event stream is closed after this; clients reconnect |
+
+In `API_LISTEN`, `METRICS_LISTEN` and `WORKER_LISTEN`, an IPv4 address such as
+`0.0.0.0:PORT` or `127.0.0.1:PORT` listens on IPv4 only, and `:PORT` on IPv4 and
+IPv6.
 
 ## Under condor_master
 

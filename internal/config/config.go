@@ -10,6 +10,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"path"
 	"path/filepath"
@@ -68,6 +69,9 @@ type API struct {
 	TLSKey        string `knob:"API_TLS_KEY"`
 	// KeyFile holds the bearer keys the front end may present, one per line.
 	KeyFile string `knob:"API_KEY_FILE"`
+	// AdminKeyFile holds the keys the admin listener requires, one per line.
+	// Only /public/ is served without one.
+	AdminKeyFile string `knob:"ADMIN_KEY_FILE"`
 	// RequireToken refuses requests without an API token or key.
 	RequireToken bool `knob:"REQUIRE_TOKEN"`
 	// WarmMax bounds a warm lease. WarmMaxLeases bounds the leases in force,
@@ -474,7 +478,7 @@ func (c *Config) validate() error {
 			bad("LLM_ROUTER_HARDWARE_WEIGHTS: the weight of %s must be positive", h)
 		}
 	}
-	for knob, p := range map[string]string{"STATE_DIR": c.StateDir, "API_KEY_FILE": c.API.KeyFile, "API_TLS_CERT": c.API.TLSCert,
+	for knob, p := range map[string]string{"STATE_DIR": c.StateDir, "API_KEY_FILE": c.API.KeyFile, "ADMIN_KEY_FILE": c.API.AdminKeyFile, "API_TLS_CERT": c.API.TLSCert,
 		"API_TLS_KEY": c.API.TLSKey, "WORKER_CCB_TOKEN_FILE": c.Workers.CCB.WorkerTokenFile} {
 		if p != "" && !filepath.IsAbs(p) {
 			bad("LLM_ROUTER_%s %q: write an absolute path; $(CONFIG_ROOT) is the configuration's directory", knob, p)
@@ -605,6 +609,20 @@ func (c *Config) validate() error {
 	return errors.Join(errs...)
 }
 
+// loopback reports whether a listen address takes connections only from this
+// machine.
+func loopback(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 // warnings are about settings that are valid but probably not meant.
 func (c *Config) warnings() []string {
 	var out []string
@@ -613,6 +631,10 @@ func (c *Config) warnings() []string {
 	}) {
 		out = append(out, "ALLOWED_USERS is set, but without LLM_ROUTER_API_KEY_FILE or LLM_ROUTER_REQUIRE_TOKEN "+
 			"requests without an API token are let in and name their own user, which matches no allowed user")
+	}
+	if c.API.AdminKeyFile == "" && !loopback(c.API.MetricsListen) {
+		out = append(out, fmt.Sprintf("LLM_ROUTER_METRICS_LISTEN %s is not loopback only, and without LLM_ROUTER_ADMIN_KEY_FILE "+
+			"anyone who can connect to it can read the stats page and create API tokens", c.API.MetricsListen))
 	}
 	for _, m := range c.Models {
 		if len(m.Deployments) > 0 && !m.Serves(0) {

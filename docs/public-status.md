@@ -9,6 +9,7 @@ the stats page.
 
 To publish it, have the ingress forward only the `/public/` prefix to the admin
 listener, unchanged. Everything else on the admin listener stays private.
+`/public/` needs no key from `LLM_ROUTER_ADMIN_KEY_FILE`.
 
 ## What it shows
 

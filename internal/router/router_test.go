@@ -57,6 +57,8 @@ type opts struct {
 	// engine replaces the fake engine's command.
 	engine string
 	extra  string
+	// adminKeys, when not nil, is written to LLM_ROUTER_ADMIN_KEY_FILE.
+	adminKeys *string
 }
 
 // listenLocal is a listener on a port the system picks, open until the test
@@ -73,9 +75,32 @@ func listenLocal(t *testing.T) net.Listener {
 
 func start(t *testing.T, o opts) *env {
 	t.Helper()
+	cfg, workers := configure(t, o)
+	r, err := startOn(t.Context(), cfg, testLogger(t), workers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &env{Router: r, t: t, cfg: cfg}
+	t.Cleanup(func() {
+		if err := r.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	return e
+}
+
+// configure is the configuration start uses, and the listener for workers.
+func configure(t *testing.T, o opts) (*config.Config, net.Listener) {
+	t.Helper()
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "keys"), []byte("# front end\nsesame\n"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if o.adminKeys != nil {
+		if err := os.WriteFile(filepath.Join(dir, "admin-keys"), []byte(*o.adminKeys), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		o.extra += "\nLLM_ROUTER_ADMIN_KEY_FILE = $(CONFIG_ROOT)/admin-keys\n"
 	}
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	workers := listenLocal(t)
@@ -121,17 +146,7 @@ LLM_DEPLOYMENT_fake_ENGINE_CONTINUATION = %s
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := startOn(t.Context(), cfg, testLogger(t), workers)
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := &env{Router: r, t: t, cfg: cfg}
-	t.Cleanup(func() {
-		if err := r.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
-	return e
+	return cfg, workers
 }
 
 func (e *env) post(path, user, prio string, body map[string]any) *http.Response {
