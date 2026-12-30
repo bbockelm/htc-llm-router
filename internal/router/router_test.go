@@ -107,7 +107,7 @@ func configure(t *testing.T, o opts) (*config.Config, net.Listener) {
 	addr := workers.Addr().String()
 	engine := o.engine
 	if engine == "" {
-		engine = fmt.Sprintf("%s -listen 127.0.0.1:{{.Port}} -slots {{.Slots}} -decode %g -prefill 20000 -load 200ms",
+		engine = fmt.Sprintf("%s -listen unix:{{.Socket}} -slots {{.Slots}} -decode %g -prefill 20000 -load 200ms",
 			testbin.Path(t, "htc-llm-fake-engine"), o.decode)
 	}
 	text := fmt.Sprintf(`
@@ -484,6 +484,16 @@ func TestColdStartAndEveryAPI(t *testing.T) {
 	}
 	if n := e.metric(`htc_llm_user_queue_wait_seconds_count{class="interactive",model="test-model",user="alice"}`); n < 5 {
 		t.Errorf("waits counted for alice: %v", n)
+	}
+}
+
+// TestDeprecatedEnginePort runs an engine command that still uses {{.Port}}.
+func TestDeprecatedEnginePort(t *testing.T) {
+	e := start(t, opts{maxWorkers: 1, slots: 1, engine: fmt.Sprintf("%s -listen 127.0.0.1:{{.Port}} -decode 2000 -load 200ms",
+		testbin.Path(t, "htc-llm-fake-engine"))})
+	resp := e.post("/v1/chat/completions", "alice", "", chat("hello", 3, false))
+	if body := read(t, resp); resp.StatusCode != 200 || !strings.Contains(body, words(3)) {
+		t.Fatalf("%d %s", resp.StatusCode, body)
 	}
 }
 

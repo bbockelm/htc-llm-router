@@ -214,7 +214,7 @@ shares.
 | `HARDWARE` | detected | Overrides the hardware name the worker reports |
 | `REQUIREMENTS` | | Job requirements, one line |
 | `SUBMIT` | | Submit commands, one per line, usually as `@=end ... @end`. The router writes `executable`, `arguments`, `requirements`, `queue` and the file-transfer commands itself |
-| `ENGINE_COMMAND` | | words. Each word is a template: `{{.Model}}`, `{{.ModelPath}}`, `{{.Port}}`, `{{.Slots}}`, `{{.ContextLength}}`, `{{.TotalContext}}` (context length × slots) |
+| `ENGINE_COMMAND` | | words. Each word is a template: `{{.Model}}`, `{{.ModelPath}}`, `{{.Socket}}`, `{{.Slots}}`, `{{.ContextLength}}`, `{{.TotalContext}}` (context length × slots); see below |
 | `ENGINE_ENV` | | words. `NAME=value` |
 | `ENGINE_HEALTH` | `/health` | Path that answers 200 when the engine is ready |
 | `ENGINE_CONTINUATION` | | `vllm` or `llama.cpp`: how a broken stream is continued. Empty: never |
@@ -227,6 +227,26 @@ shares.
 
 [examples/htc-llm-router.conf](../examples/htc-llm-router.conf) has two
 deployments of one model, one of them shared.
+
+### The engine's socket
+
+The engine listens on the Unix socket `{{.Socket}}`, a path ending in `.sock` in
+a new directory that only the job's user can enter. Other users of the machine
+cannot connect to it, as they can to a loopback port. The worker also passes a
+key in `VLLM_API_KEY` and `LLAMA_API_KEY`.
+
+```
+# vLLM
+LLM_DEPLOYMENT_spark_ENGINE_COMMAND = vllm serve {{.ModelPath}} --served-model-name {{.Model}} \
+    --uds {{.Socket}} --max-num-seqs {{.Slots}} --max-model-len {{.ContextLength}}
+# llama.cpp: a --host ending in .sock is a socket
+LLM_DEPLOYMENT_mac_ENGINE_COMMAND = llama-server -m {{.ModelPath}} --alias {{.Model}} \
+    --host {{.Socket}} -np {{.Slots}} -c {{.TotalContext}}
+```
+
+`{{.Port}}`, a loopback port the worker picks, is deprecated in favor of
+`{{.Socket}}` and will be removed in a later release. A worker whose command
+uses it logs a warning, and so does `-check`. A command cannot use both.
 
 ### Restricted deployments
 

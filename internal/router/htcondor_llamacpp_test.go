@@ -66,7 +66,7 @@ LLM_DEPLOYMENT_hello_cpu_SUBMIT @=end
     request_disk = 64MB
 @end
 LLM_DEPLOYMENT_hello_cpu_ENGINE_CONTINUATION = llama.cpp
-LLM_DEPLOYMENT_hello_cpu_ENGINE_COMMAND = %s -m {{.ModelPath}} --alias {{.Model}} --host 127.0.0.1 --port {{.Port}} -np {{.Slots}} -c {{.TotalContext}} -t 1
+LLM_DEPLOYMENT_hello_cpu_ENGINE_COMMAND = %s -m {{.ModelPath}} --alias {{.Model}} --host {{.Socket}} -np {{.Slots}} -c {{.TotalContext}} -t 1
 `, p.h.GetConfigFile(), port, port, platform, testbin.Path(t, "htc-llm-worker"), platform, model, server)
 	file := filepath.Join(t.TempDir(), "condor_config")
 	if err := os.WriteFile(file, []byte(text), 0o600); err != nil { //nolint:gosec // a test directory; the model path is the tester's

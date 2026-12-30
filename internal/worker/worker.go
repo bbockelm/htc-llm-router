@@ -122,7 +122,7 @@ func Run(ctx context.Context, o Options) error {
 	}()
 	defer func() { hangUp(nil); <-connDone }()
 
-	e, err := startEngine(b, o.EngineOutput)
+	e, err := startEngine(b, o.EngineOutput, o.Log)
 	if err != nil {
 		return a.fail(fmt.Errorf("cannot start engine: %w", err), "")
 	}
