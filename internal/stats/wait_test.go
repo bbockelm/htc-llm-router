@@ -320,6 +320,27 @@ func TestWaitGraceSurvivesARewait(t *testing.T) {
 	})
 }
 
+// A trigger that ended while nobody watched gives no grace an hour later.
+func TestWaitNoGraceForAnUnseenEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newWaitFixture(t, config.API{})
+		f.starting()
+		c := f.wait(t.Context(), bigWait+"?if=triggered&timeout=1")
+		time.Sleep(time.Second)
+		check(t, answered(t, c), http.StatusOK, "timeout", "")
+		f.cold()
+		time.Sleep(time.Hour) // no waiters, so no readings
+		c = f.wait(t.Context(), bigWait+"?if=triggered")
+		synctest.Wait()
+		select {
+		case rec := <-c:
+			check(t, rec, http.StatusConflict, "not_triggered", "")
+		default:
+			t.Fatal("an hour-old trigger put the wait in grace")
+		}
+	})
+}
+
 // LLM_ROUTER_PUBLIC_WAITERS = 0 turns both endpoints off.
 func TestWaitTurnedOff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

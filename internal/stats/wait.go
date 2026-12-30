@@ -247,7 +247,13 @@ func (s *Server) refresh() {
 		case a.Triggered || a.State == stateReady:
 			delete(next.ended, name)
 		case prev != nil && prev.av[name] != nil && prev.av[name].Triggered:
+			// Readings are taken only while someone waits. If the last one
+			// is old, the trigger ended unseen, some time after it: its window
+			// starts then, and has likely passed.
 			next.ended[name] = now
+			if now.Sub(prev.at) > 2*publicEvery {
+				next.ended[name] = prev.at
+			}
 		}
 	}
 	w.snap = next
