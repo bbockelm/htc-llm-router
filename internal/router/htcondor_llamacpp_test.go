@@ -37,7 +37,8 @@ func TestHTCondorLlamaCpp(t *testing.T) {
 		t.Skip("llama-server is not on PATH")
 	}
 	p := newPool(t)
-	_, port, _ := net.SplitHostPort(freeAddr(t))
+	workers := listenLocal(t)
+	_, port, _ := net.SplitHostPort(workers.Addr().String())
 	platform := runtime.GOOS + "/" + runtime.GOARCH
 	text := fmt.Sprintf(`
 include : %s
@@ -75,7 +76,7 @@ LLM_DEPLOYMENT_hello_cpu_ENGINE_COMMAND = %s -m {{.ModelPath}} --alias {{.Model}
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := Start(t.Context(), cfg, testLogger(t))
+	r, err := startOn(t.Context(), cfg, testLogger(t), workers)
 	if err != nil {
 		t.Fatal(err)
 	}

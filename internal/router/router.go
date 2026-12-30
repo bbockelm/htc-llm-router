@@ -51,10 +51,13 @@ type Router struct {
 }
 
 // Start runs a router until ctx ends or Stop is called.
-func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Router, err error) {
-	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
-		return nil, err
-	}
+func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (*Router, error) {
+	return startOn(outer, cfg, log, nil)
+}
+
+// startOn is Start, with workers, when not nil, an open listener that takes
+// the place of cfg.Workers.Listen. The router closes it.
+func startOn(outer context.Context, cfg *config.Config, log *slog.Logger, workers net.Listener) (_ *Router, err error) {
 	// stopping begins the shutdown. ctx carries the worker connections and ends
 	// later, when the requests on them have finished.
 	stopping, stop := context.WithCancel(outer)
@@ -72,6 +75,12 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 			cleanup()
 		}
 	}()
+	if workers != nil {
+		closers = append(closers, func() { _ = workers.Close() })
+	}
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
+		return nil, err
+	}
 
 	var keys []string
 	if cfg.API.KeyFile != "" {
@@ -199,13 +208,14 @@ func Start(outer context.Context, cfg *config.Config, log *slog.Logger) (_ *Rout
 		return nil, err
 	}
 	r.API, r.Admin = apiL.Addr().String(), adminL.Addr().String()
-	if cfg.Workers.Listen != "" {
-		l, err := listen(cfg.Workers.Listen)
-		if err != nil {
+	if workers == nil && cfg.Workers.Listen != "" {
+		if workers, err = listen(cfg.Workers.Listen); err != nil {
 			return nil, err
 		}
-		r.Workers = l.Addr().String()
-		background(func() error { return ts.Serve(ctx, l) })
+	}
+	if workers != nil {
+		r.Workers = workers.Addr().String()
+		background(func() error { return ts.Serve(ctx, workers) })
 	}
 	if len(brokers) > 0 {
 		sec, err := hc.BrokerSecurity()
