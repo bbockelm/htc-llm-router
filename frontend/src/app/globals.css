@@ -1,3 +1,5 @@
+@import 'tailwindcss';
+
 :root {
 	color-scheme: light;
 	--page: #f9f9f9;
@@ -45,7 +47,7 @@ p.note { color: var(--text-2); margin: 4px 0 8px; max-width: 80ch; }
 
 .filters { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 8px 0; }
 .filters label { color: var(--text-2); display: flex; gap: 6px; align-items: center; }
-select, input[type=search], input[type=text], input[type=number], button.action, .token-form button {
+select, input[type=search], input[type=text], input[type=number], button.action, .token-form button, .multi-button, .secret button {
 	font: inherit; color: var(--text); background: var(--surface);
 	border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
 }
@@ -133,11 +135,35 @@ details.numbers summary { cursor: pointer; color: var(--text-2); }
 details.numbers .table-wrap { max-height: 300px; overflow-y: auto; margin-top: 6px; }
 .meter .fill-sample { width: 40%; }
 
+ul { list-style: none; }
+button.link { font: inherit; color: var(--series); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; }
+
 .token-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 8px 0; }
-.token-form label { color: var(--text-2); display: flex; flex-direction: column; gap: 2px; }
-.token-form input[type=number] { width: 8em; }
-button.action, .token-form button { cursor: pointer; }
+.token-form label, .token-form .field { color: var(--text-2); display: flex; flex-direction: column; gap: 2px; }
+.token-form .field > span { color: var(--text-2); }
+.token-form .pair { display: flex; flex-direction: row; gap: 6px; align-items: center; }
+.token-form input[type=number] { width: 7em; }
+.token-form input[type=text] { width: 14em; }
+button.action, .token-form button, .secret button { cursor: pointer; }
+.token-form button[type=submit] { background: var(--series); color: #fff; border-color: var(--series); }
+.token-form button[type=submit]:disabled { opacity: 0.6; cursor: default; }
 .unavailable { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin: 8px 0; max-width: 80ch; }
-.secret { background: var(--surface); border: 1px solid var(--series); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
-.secret p { margin: 0 0 4px; }
-.secret code { user-select: all; word-break: break-all; }
+
+.multi { position: relative; }
+.multi-button { min-width: 12em; max-width: 22em; text-align: left; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.multi-button::after { content: " \25BE"; float: right; color: var(--text-2); }
+.multi-list {
+	position: absolute; z-index: 5; top: calc(100% + 4px); left: 0; min-width: 100%; max-height: 300px; overflow-y: auto;
+	background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+	box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+}
+.multi-list label { display: flex !important; flex-direction: row !important; gap: 8px; align-items: center; color: var(--text) !important; padding: 3px 0; white-space: nowrap; cursor: pointer; }
+.multi-actions { display: flex; gap: 12px; border-top: 1px solid var(--grid); margin-top: 4px; padding-top: 4px; }
+
+.secret { position: relative; background: var(--surface); border: 1px solid var(--series); border-radius: 8px; padding: 8px 44px 8px 12px; margin: 8px 0; }
+.secret p { margin: 0 0 6px; }
+.secret .value { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.secret code { user-select: all; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.secret .close { position: absolute; top: 6px; right: 6px; border: 0; background: none; font-size: 20px; line-height: 1; padding: 2px 8px; color: var(--text-2); }
+.secret .close:hover { background: var(--hover); }
+.copied { color: var(--good); }

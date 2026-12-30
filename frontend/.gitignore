@@ -1,0 +1,8 @@
+/node_modules/
+/.next/
+/out/
+/dist/
+/next-env.d.ts
+*.tsbuildinfo
+# Written by next dev.
+/AGENTS.md

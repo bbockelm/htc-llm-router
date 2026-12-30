@@ -51,7 +51,7 @@ func publicServer(t *testing.T, now time.Time, ms []*config.Model, members []fle
 		Config: cfg, Sched: sc, Book: book, Ledgers: ledgers, Metrics: metrics.New(), Store: st,
 		Members: func() []fleet.Member { return members },
 		Outlook: func(string) sched.Outlook { t.Error("the public page asked the scaler"); return sched.Outlook{} },
-		Log:     slog.New(slog.DiscardHandler), Started: now.Add(-10 * 24 * time.Hour),
+		Log:     slog.New(slog.DiscardHandler), Started: now.Add(-10 * 24 * time.Hour), Pages: testPages,
 	}
 }
 
@@ -467,7 +467,7 @@ func TestPublicDoesNotLeak(t *testing.T) {
 	}
 	public = true
 	page := map[string]string{}
-	for path := range publicFiles {
+	for _, path := range []string{"", "_next/static/chunks/p.js", "_next/static/chunks/p.css"} {
 		page["/public/"+path] = ""
 	}
 	page["/public/api/status"] = ""
@@ -566,10 +566,9 @@ func TestPublicPaths(t *testing.T) {
 	}
 
 	for _, c := range []struct{ path, typ, body string }{
-		{"/public/", "text/html", `<script src="public.js"`},
-		{"/public/public.js", "text/javascript", "api/status"},
-		{"/public/common.js", "text/javascript", "window.ui"},
-		{"/public/style.css", "text/css", "--series"},
+		{"/public/", "text/html", "PUBLIC PAGE"},
+		{"/public/_next/static/chunks/p.js", "text/javascript", "PUBLIC CHUNK"},
+		{"/public/_next/static/chunks/p.css", "text/css", "--series"},
 		{"/public/api/status", "application/json", `"models"`},
 	} {
 		resp, body := get(c.path)
@@ -587,7 +586,9 @@ func TestPublicPaths(t *testing.T) {
 
 	// What the admin listener serves elsewhere, under the public prefix.
 	for _, path := range []string{
-		"/public/index.html", "/public/app.js", "/public/public.html", "/public/static/app.js",
+		"/public/index.html", "/public/index.txt", "/public/404.html", "/public/app.js", "/public/public.html", "/public/static/app.js",
+		"/public/_next/static/chunks/a.js", "/public/_next/static/chunks/",
+		"/public/_next/", "/public/_next/static/chunks/a.css",
 		"/public/api/stats", "/public/api/stats?window=hour", "/public/api/", "/public/api/status/more",
 		"/public/ui/", "/public/ui/api/stats", "/public/metrics", "/public/status",
 	} {
@@ -597,9 +598,10 @@ func TestPublicPaths(t *testing.T) {
 	}
 	// Paths that leave the prefix are redirected, never answered: the
 	// ingress refuses where they go.
-	for _, path := range []string{"/public/../metrics", "/public/%2e%2e/metrics", "/public/..%2fmetrics", "/public//status", "/public/./../ui/api/stats"} {
+	for _, path := range []string{"/public/../metrics", "/public/%2e%2e/metrics", "/public/..%2fmetrics", "/public//status", "/public/./../ui/api/stats",
+		"/public/_next/static/chunks/../../../index.txt", "/public/_next/static/../../../ui/_next/static/chunks/a.js"} {
 		resp, body := get(path)
-		if resp.StatusCode == http.StatusOK || strings.Contains(body, "htc_llm_") || strings.Contains(body, "ADMIN STATUS") || strings.Contains(body, `"workers"`) {
+		if resp.StatusCode == http.StatusOK || strings.Contains(body, "htc_llm_") || strings.Contains(body, "ADMIN STATUS") || strings.Contains(body, `"workers"`) || strings.Contains(body, "PAYLOAD") || strings.Contains(body, "ADMIN") {
 			t.Errorf("%s: status %d, body %.60q", path, resp.StatusCode, body)
 		}
 	}

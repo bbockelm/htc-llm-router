@@ -135,6 +135,14 @@ func TestAdminTokens(t *testing.T) {
 	if w.Code != 200 || strings.Contains(w.Body.String(), secret) || strings.Contains(w.Body.String(), "hash") || !strings.Contains(w.Body.String(), `"alice"`) {
 		t.Errorf("list: %d %s", w.Code, w.Body)
 	}
+	// The page reads the list again after a change: no cache may answer.
+	if got := w.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("list: Cache-Control %q", got)
+	}
+	var list struct{ Tokens []map[string]any }
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil || len(list.Tokens) != 1 || list.Tokens[0]["id"] != tok["id"] || list.Tokens[0]["state"] != "active" {
+		t.Errorf("list: %v %+v", err, list)
+	}
 
 	if w := e.do(e.api, http.MethodGet, "/v1/models", nil, "Authorization", "Bearer "+secret); w.Code != 200 ||
 		!strings.Contains(w.Body.String(), `"small"`) || strings.Contains(w.Body.String(), `"big"`) {

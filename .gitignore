@@ -4,3 +4,6 @@
 *.db-shm
 *.db-wal
 /testdata/
+# The web pages, built by `make ui`.
+/internal/webui/dist/*
+!/internal/webui/dist/.keep

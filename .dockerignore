@@ -2,3 +2,9 @@ bin/
 state/
 testdata/
 .git/
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/dist/
+internal/webui/dist/ui/
+internal/webui/dist/public/

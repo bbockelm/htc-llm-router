@@ -6,9 +6,7 @@ package stats
 import (
 	"bytes"
 	"context"
-	"embed"
 	"encoding/json"
-	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -26,6 +24,7 @@ import (
 	"github.com/bbockelm/htc-llm-router/internal/perf"
 	"github.com/bbockelm/htc-llm-router/internal/sched"
 	"github.com/bbockelm/htc-llm-router/internal/store"
+	"github.com/bbockelm/htc-llm-router/internal/webui"
 )
 
 const (
@@ -47,9 +46,6 @@ const (
 // Windows are the spans the page can show.
 var Windows = map[string]time.Duration{"hour": time.Hour, "day": 24 * time.Hour, "week": 7 * 24 * time.Hour}
 
-//go:embed static
-var static embed.FS
-
 // Server samples the router and serves the page. Set the exported fields, then
 // call Register and Run.
 type Server struct {
@@ -69,6 +65,8 @@ type Server struct {
 	Store   *store.Store
 	Log     *slog.Logger
 	Started time.Time
+	// Pages are the web pages; nil is those built into the binary.
+	Pages *webui.Pages
 
 	mu           sync.Mutex
 	fine, coarse ring
@@ -84,20 +82,25 @@ type Server struct {
 
 // Register adds the page, its files and its data to an admin mux.
 func (s *Server) Register(mux *http.ServeMux) {
-	files, err := fs.Sub(static, "static")
-	if err != nil {
-		panic(err) // the embedded tree is fixed at build time
-	}
 	mux.Handle("GET /{$}", secure(http.RedirectHandler("/ui/", http.StatusFound)))
-	mux.Handle("GET /ui/", secure(http.StripPrefix("/ui/", http.FileServerFS(files))))
+	mux.Handle("GET /ui/", secure(http.StripPrefix("/ui", s.pages().Admin())))
 	mux.Handle("GET /ui/api/stats", secure(http.HandlerFunc(s.serveStats)))
+}
+
+var defaultPages = sync.OnceValue(webui.Default)
+
+func (s *Server) pages() *webui.Pages {
+	if s.Pages != nil {
+		return s.Pages
+	}
+	return defaultPages()
 }
 
 // secure adds the headers every response of the page carries.
 func secure(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hd := w.Header()
-		hd.Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		hd.Set("Content-Security-Policy", webui.Policy)
 		hd.Set("X-Content-Type-Options", "nosniff")
 		hd.Set("Referrer-Policy", "no-referrer")
 		hd.Set("Cache-Control", "no-cache")
