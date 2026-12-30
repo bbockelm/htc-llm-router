@@ -17,7 +17,8 @@ const nextConfig = {
   basePath,
   trailingSlash: true,
   // Only this page's files are routes: page.admin.tsx or page.public.tsx.
-  pageExtensions: [`${page}.tsx`],
+  // In `next dev`, src/proxy.dev.ts adds ROUTER_ADMIN_KEY to data requests.
+  pageExtensions: production ? [`${page}.tsx`] : [`${page}.tsx`, 'dev.ts'],
   poweredByHeader: false,
   reactStrictMode: true,
 

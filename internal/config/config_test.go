@@ -359,3 +359,25 @@ func TestPublicWaiters(t *testing.T) {
 		t.Error("-1 accepted")
 	}
 }
+
+func TestAdminListenerWarning(t *testing.T) {
+	for listen, warn := range map[string]bool{
+		"127.0.0.1:9090": false, "[::1]:9090": false, "localhost:9090": false,
+		"0.0.0.0:9090": true, ":9090": true, "192.0.2.1:9090": true, "router.example.org:9090": true,
+	} {
+		c, err := load(t, small+"LLM_ROUTER_METRICS_LISTEN = "+listen+"\n")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.ContainsFunc(c.Warnings, func(w string) bool { return strings.Contains(w, "LLM_ROUTER_ADMIN_KEY_FILE") }); got != warn {
+			t.Errorf("%s: %q", listen, c.Warnings)
+		}
+		c, err = load(t, small+"LLM_ROUTER_METRICS_LISTEN = "+listen+"\nLLM_ROUTER_ADMIN_KEY_FILE = /etc/admin-keys\n")
+		if err != nil || len(c.Warnings) != 0 {
+			t.Errorf("%s with a key file: %v %q", listen, err, c.Warnings)
+		}
+	}
+	if _, err := load(t, small+"LLM_ROUTER_ADMIN_KEY_FILE = admin-keys\n"); err == nil || !strings.Contains(err.Error(), "LLM_ROUTER_ADMIN_KEY_FILE") {
+		t.Errorf("relative path: %v", err)
+	}
+}

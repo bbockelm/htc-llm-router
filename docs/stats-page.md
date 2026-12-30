@@ -3,9 +3,21 @@
 The admin listener (`LLM_ROUTER_METRICS_LISTEN`, default `127.0.0.1:9090`)
 serves a page with the router's performance and usage at `/ui/`; `/` redirects
 there. The page names users by the identity the front end sends, usually an
-email address. It has no login, and whoever reaches it can create API tokens:
-keep the admin listener private and reach it through a tunnel. A page with no user data, for anyone, is at `/public/`; see
+email address. A page with no user data, for anyone, is at `/public/`; see
 [public-status.md](public-status.md).
+
+Without `LLM_ROUTER_ADMIN_KEY_FILE`, the page has no login, and whoever reaches
+it can create API tokens: keep the admin listener private and reach it through
+a tunnel.
+
+With `LLM_ROUTER_ADMIN_KEY_FILE`, every request to the admin listener except
+those under `/public/` needs a key from that file, as `Authorization: Bearer
+<key>` or as the password of HTTP Basic credentials with any user name; others
+get 401. That covers the page, its data, `/admin/`, `/metrics`, `/status` and
+`/`. A proxy that signs staff in can add the key to the requests it forwards.
+`X-Forwarded-User`, `X-Forwarded-Email`, `X-Auth-Request-User` and
+`X-Auth-Request-Email` record who created or revoked a token; they grant no
+access. See [configuration.md](configuration.md#router).
 
 ## Opening it
 
@@ -28,6 +40,9 @@ kubectl -n <namespace> port-forward deploy/<router-deployment> 9090:9090
 ```
 
 Then open <http://127.0.0.1:9090/>. The page refreshes every 30 seconds.
+
+With `LLM_ROUTER_ADMIN_KEY_FILE`, a browser needs the key added, as by the
+proxy; `curl` sends it with `-H "Authorization: Bearer $KEY"`.
 
 ## What it shows
 
@@ -77,8 +92,11 @@ npm run dev:public   # the public page, at http://localhost:3000/public/
 ```
 
 The pages reload as you edit them and read their data from the router's admin
-listener at `ROUTER_ADMIN_URL` (default `http://127.0.0.1:9090`). The dev server
-listens on 127.0.0.1 only: it passes token management through to the router.
+listener at `ROUTER_ADMIN_URL` (default `http://127.0.0.1:9090`). For a router
+with `LLM_ROUTER_ADMIN_KEY_FILE`, set `ROUTER_ADMIN_KEY` to one of its keys; the
+dev server sends it as the bearer credential on the requests it passes through.
+The dev server listens on 127.0.0.1 only: it passes token management through to
+the router.
 `make ui-check` lints, type-checks and tests them. `go test -tags embed_frontend`
 needs the pages built first, with `make ui`.
 

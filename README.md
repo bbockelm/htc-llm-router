@@ -53,7 +53,8 @@ The stats page is at <http://localhost:9090/>; see [docs/stats-page.md](docs/sta
    submits its workers as the user it runs as. It can also be run by hand, as a
    user who can `condor_submit`.
 4. Point LiteLLM at it: [examples/litellm.yaml](examples/litellm.yaml).
-5. Scrape `LLM_ROUTER_METRICS_LISTEN` and load
+5. Scrape `LLM_ROUTER_METRICS_LISTEN`, with a bearer key from
+   `LLM_ROUTER_ADMIN_KEY_FILE` if that is set, and load
    [deploy/prometheus/alerts.yml](deploy/prometheus/alerts.yml). It records
    `htc_llm:utilization:ratio_rate30m` (how busy each model is) and
    `htc_llm:user_fair_share:ratio6h` (what each user got over a fair share). The

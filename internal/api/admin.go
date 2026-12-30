@@ -1,8 +1,11 @@
 package api
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -19,7 +22,8 @@ type tokenView struct {
 }
 
 // RegisterAdmin adds token management and the warm leases to the admin mux,
-// which is trusted: whoever reaches it may create tokens.
+// which is trusted: whoever reaches it, with a key from
+// LLM_ROUTER_ADMIN_KEY_FILE when that is set, may create tokens.
 func (s *Server) RegisterAdmin(mux *http.ServeMux) {
 	// Browsers on other sites may not change anything.
 	cop := http.NewCrossOriginProtection()
@@ -36,6 +40,58 @@ func (s *Server) RegisterAdmin(mux *http.ServeMux) {
 	})
 }
 
+// RequireAdminKey passes to next a request with one of keys as its bearer
+// credential, or as the password of HTTP Basic credentials with any user name,
+// and answers 401 to the rest. The challenge is Bearer, so that browsers do not
+// ask for a password.
+func RequireAdminKey(keys []string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secret := ""
+		if scheme, b, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
+			secret = strings.TrimSpace(b)
+		} else if ok && strings.EqualFold(scheme, "Basic") {
+			secret = basicPassword(b)
+		}
+		if secret == "" || !auth.MatchKey(keys, secret) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.Header().Set("Cache-Control", "no-store")
+			adminError(w, http.StatusUnauthorized, "a valid admin key is required")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// basicPassword is the password in HTTP Basic credentials, or empty. The user
+// name may contain colons, so the password is what follows the last one.
+func basicPassword(credentials string) string {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(credentials))
+	if err != nil {
+		return ""
+	}
+	i := bytes.LastIndexByte(raw, ':')
+	if i < 0 {
+		return ""
+	}
+	return string(raw[i+1:])
+}
+
+// LoadAdminKeys reads LLM_ROUTER_ADMIN_KEY_FILE like LLM_ROUTER_API_KEY_FILE.
+// A key may not contain a colon, which ends the user name in HTTP Basic
+// credentials.
+func LoadAdminKeys(file string) ([]string, error) {
+	keys, err := auth.LoadKeys(file)
+	if err != nil {
+		return nil, err
+	}
+	for i, k := range keys {
+		if strings.Contains(k, ":") {
+			return nil, fmt.Errorf("%s: key %d contains a colon", file, i+1)
+		}
+	}
+	return keys, nil
+}
+
 // noStore keeps caches from answering for the admin API: a list read from one
 // would hide a token just created or revoked.
 func noStore(f http.HandlerFunc) http.HandlerFunc {
@@ -45,7 +101,8 @@ func noStore(f http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// adminName is who the admin listener's proxy says is asking.
+// adminName is who the admin listener's proxy says is asking. It only records
+// who created or revoked a token; it grants nothing.
 func adminName(r *http.Request) string {
 	for _, h := range []string{"X-Forwarded-User", "X-Forwarded-Email", "X-Auth-Request-User", "X-Auth-Request-Email"} {
 		if v := strings.TrimSpace(r.Header.Get(h)); v != "" && len(v) <= 256 {

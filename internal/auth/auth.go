@@ -193,9 +193,13 @@ func (a *Authenticator) Identify(r *http.Request) (Caller, error) {
 	return c, nil
 }
 
-func (a *Authenticator) isKey(secret string) bool {
+func (a *Authenticator) isKey(secret string) bool { return MatchKey(a.Keys, secret) }
+
+// MatchKey reports whether secret is one of keys. It compares with every key,
+// each in constant time.
+func MatchKey(keys []string, secret string) bool {
 	ok := 0
-	for _, k := range a.Keys {
+	for _, k := range keys {
 		ok |= subtle.ConstantTimeCompare([]byte(k), []byte(secret))
 	}
 	return ok == 1
