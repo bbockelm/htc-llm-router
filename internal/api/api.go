@@ -181,7 +181,11 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
 		refuse(http.StatusBadRequest, "invalid_request_error", "request is not a JSON object")
 		return
 	}
-	m := s.Config.Model(b.str("model"))
+	m, auto := s.Config.Model(b.str("model")), false
+	if m == nil {
+		m = s.Config.AutoFor(b.str("model"))
+		auto = m != nil
+	}
 	if m == nil {
 		refuse(http.StatusNotFound, "model_not_found", "model %q does not exist", b.str("model"))
 		return
@@ -196,11 +200,12 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, api string) {
 		return
 	}
 	b.set("model", m.Name)
-	c := newCall(s, api, caller, cl, m, b)
-	if !m.Serves(caller.Access(m)) && !slices.ContainsFunc(c.req.Fallbacks, func(a sched.Alternative) bool {
+	c := newCall(s, api, caller, cl, m, auto, b)
+	// A model's AutoName is for the callers who may use the model itself.
+	if !m.Serves(caller.Access(m)) && (auto || !slices.ContainsFunc(c.req.Fallbacks, func(a sched.Alternative) bool {
 		fb := s.Config.Model(a.Model)
 		return fb != nil && fb.Serves(caller.Access(fb))
-	}) {
+	})) {
 		refuse(http.StatusForbidden, "permission_error", "model %s is not available to you", m.Name)
 		return
 	}
@@ -252,6 +257,10 @@ func (s *Server) entries(caller *auth.Caller) []modelEntry {
 			ContextLength: m.ContextLength, MaxModelLen: m.ContextLength, APIs: m.APIs, Availability: a}
 		out = append(out, e)
 		for _, n := range m.Aliases {
+			e.ID, e.Root = n, m.Name
+			out = append(out, e)
+		}
+		if n := m.AutoName(); n != "" {
 			e.ID, e.Root = n, m.Name
 			out = append(out, e)
 		}

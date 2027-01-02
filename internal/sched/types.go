@@ -97,8 +97,9 @@ type Request struct {
 	// Fallbacks may answer an interactive request instead of Model once it
 	// has waited FallbackAfter while Model has no ready worker, or with
 	// FallbackWhenBusy while it is still waiting: the first that has a free
-	// slot. A request falls back at most once, and only before its first
-	// attempt.
+	// slot. With FallbackAfter 0 it may fall back at once, even from a model
+	// that cannot get a worker. A request falls back at most once, and only
+	// before its first attempt.
 	Fallbacks        []Alternative
 	FallbackAfter    time.Duration
 	FallbackWhenBusy bool

@@ -72,7 +72,10 @@ type call struct {
 	resumes int
 }
 
-func newCall(s *Server, api string, caller auth.Caller, class sched.Class, m *config.Model, b body) *call {
+// newCall starts a request for m. auto says the client asked for m's
+// AutoName: m.AutoModel answers at once if m has no ready worker, in place of
+// m's own fallbacks.
+func newCall(s *Server, api string, caller auth.Caller, class sched.Class, m *config.Model, auto bool, b body) *call {
 	user := caller.User
 	c := &call{s: s, api: api, model: m, user: user, gateway: caller.Gateway, class: class, body: b, start: time.Now()}
 	c.streaming = b.boolean("stream") && api != config.APIEmbeddings
@@ -101,10 +104,16 @@ func newCall(s *Server, api string, caller auth.Caller, class sched.Class, m *co
 		r.ExpectedOutput = s.Book.ExpectedOutput(m.Name, class.String(), outputLimit(b)) * max(b.integer("n"), 1)
 	}
 	if class == sched.Interactive && fallsBack(api, b) {
+		fbs := m.Fallbacks
 		r.FallbackAfter, r.FallbackWhenBusy = m.FallbackAfter.D(), m.FallbackWhenBusy
-		for _, fb := range m.Fallbacks {
+		if auto {
+			fbs = []*config.Model{m.AutoModel}
+			r.FallbackAfter, r.FallbackWhenBusy = 0, false
+		}
+		for _, fb := range fbs {
 			n := s.Book.EstimateTokens(fb.Name, c.bytes)
-			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength || !caller.MayUse(fb) {
+			may := caller.MayUse(fb) || (auto && caller.MayUseAuto(m))
+			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength || !may {
 				continue
 			}
 			r.Fallbacks = append(r.Fallbacks, sched.Alternative{Model: fb.Name, Prefix: kvhash.Chain(cacheSalt(fb, user), parts...), PromptTokens: n,

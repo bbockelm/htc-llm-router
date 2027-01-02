@@ -241,7 +241,7 @@ func TestFallbacksInScope(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		call := newCall(e.s, config.APIChat, c, sched.Interactive, e.s.Config.Model("big"), body{})
+		call := newCall(e.s, config.APIChat, c, sched.Interactive, e.s.Config.Model("big"), false, body{})
 		if call.req.User != "alice" || len(call.req.Fallbacks) != x.want {
 			t.Errorf("%v: user %q, fallbacks %+v, want %d", x.models, call.req.User, call.req.Fallbacks, x.want)
 		}
@@ -260,12 +260,12 @@ func TestRequestCarriesGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := newCall(e.s, config.APIChat, c, sched.Interactive, e.s.Config.Model("big"), body{})
+	call := newCall(e.s, config.APIChat, c, sched.Interactive, e.s.Config.Model("big"), false, body{})
 	if call.req.User != "erin" || call.req.Gateway != "litellm-chtc" || !call.req.Vouched {
 		t.Errorf("request user %q gateway %q vouched %v", call.req.User, call.req.Gateway, call.req.Vouched)
 	}
 	// An anonymous caller names itself.
-	anon := newCall(e.s, config.APIChat, auth.Caller{Kind: auth.Anonymous, User: "erin"}, sched.Interactive, e.s.Config.Model("big"), body{})
+	anon := newCall(e.s, config.APIChat, auth.Caller{Kind: auth.Anonymous, User: "erin"}, sched.Interactive, e.s.Config.Model("big"), false, body{})
 	if anon.req.User != "erin" || anon.req.Vouched {
 		t.Errorf("anonymous request user %q vouched %v", anon.req.User, anon.req.Vouched)
 	}

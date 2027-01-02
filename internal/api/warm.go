@@ -33,7 +33,11 @@ type warmResponse struct {
 // warm keeps a model running for the caller for a while.
 func (s *Server) warm(w http.ResponseWriter, r *http.Request, id string) {
 	caller := auth.From(r.Context())
+	// Warming a model's AutoName warms the model.
 	m := s.Config.Model(id)
+	if m == nil {
+		m = s.Config.AutoFor(id)
+	}
 	if m == nil {
 		writeError(w, false, http.StatusNotFound, "model_not_found", "no such model")
 		return

@@ -172,6 +172,7 @@ that are plain numbers in `$_CONDOR_MACHINE_AD` and `$_CONDOR_JOB_AD`.
 | `LLM_MODEL_<tag>_FALLBACK` | | list of model tags from `LLM_ROUTER_MODELS`. Models that may answer an interactive request for this one; see below |
 | `LLM_MODEL_<tag>_FALLBACK_AFTER` | 60 | seconds. How long an interactive request waits before it may fall back |
 | `LLM_MODEL_<tag>_FALLBACK_WHEN_BUSY` | false | Fall back from a model whose workers are ready but busy, too |
+| `LLM_MODEL_<tag>_AUTO` | | a model tag from `LLM_ROUTER_MODELS`. Offers `<name>-auto`, which this model answers if it is ready and the named model answers if not; see [Auto](#auto) |
 
 ### Fallback
 
@@ -195,7 +196,43 @@ not apply.
 
 The model that answers is charged, and counts the request in its metrics. The
 model asked for keeps starting, and its idle timeout counts from the last
-request that fell back. `htc_llm_fallbacks_total{from, to}` counts fallbacks.
+request that fell back. A request that may fall back but finds no free slot,
+while the model it asked for has no ready worker for it, counts toward the
+workers of its first fallback, and toward the model it asked for only as a
+request waiting for it, without its cost. `htc_llm_fallbacks_total{from, to}`
+counts fallbacks.
+
+With `FALLBACK_AFTER = 0`, a request falls back at once. If a fallback has or
+can get a worker for it, a model with no ready worker for the request does not
+throttle it, and a model that has no worker for it and cannot get one does not
+refuse it with status 503.
+
+### Auto
+
+With `LLM_MODEL_<tag>_AUTO`, clients may also ask for `<name>-auto`, where
+`<name>` is the model's `NAME`. An interactive request for `<name>-auto` goes to
+the model if it has a ready worker the caller may use, and waits for a slot
+there if its workers are busy. If the model has no ready worker the caller may
+use, the request goes at once to the `AUTO` model, without `FALLBACK_AFTER`, and
+counts toward starting the model as a fallback does. Once the model is ready,
+requests for `<name>-auto` go to it.
+
+The rules of [Fallback](#fallback) apply otherwise: only requests that may fall
+back, and that the `AUTO` model can take and the caller may use, go to it; the
+others wait for the model. A request for `<name>-auto` is handled as one for a
+model with `FALLBACK_AFTER = 0`. The model's own `FALLBACK` knobs apply only to
+requests for `<name>` and its aliases, and not to `<name>-auto`.
+
+`/v1/models` lists `<name>-auto`, with `root` set to `<name>`, to the callers who
+may use the model; other callers are refused with status 403. A request
+answered by the `AUTO` model names that model in its response body and in
+`X-HTC-Model`, and has `X-HTC-Fallback-From: <name>`. `<name>-auto` must not be
+the name or alias of another model, and the `AUTO` model must support one of the
+model's `APIS`.
+
+In an API token's `models`, `<name>-auto` allows `<name>`, and allows the
+`AUTO` model only to answer requests for `<name>-auto`. In `warm`, it stands for
+`<name>`. Warming `<name>-auto` warms `<name>`.
 
 ## Deployments
 
