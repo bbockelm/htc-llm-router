@@ -147,7 +147,9 @@ Behind LiteLLM, see [examples/litellm.yaml](examples/litellm.yaml).
 The response has `X-HTC-Queue-Ms`, `X-HTC-Attempts`, `X-HTC-Request-Id` and,
 once a worker has taken the request, `X-HTC-Model`, the model that answers. A
 model may name others to answer interactive requests while it starts
-(`LLM_MODEL_<tag>_FALLBACK`, see [configuration](docs/configuration.md#fallback)).
+(`LLM_MODEL_<tag>_FALLBACK`, see [configuration](docs/configuration.md#fallback)),
+or offer `<name>-auto`, which another model answers at once while the model is
+not ready (`LLM_MODEL_<tag>_AUTO`, see [configuration](docs/configuration.md#auto)).
 A request answered that way has `X-HTC-Fallback-From`, the model asked for, and
 the response body names the model that answered. A stream whose keepalives
 began before the fallback has neither header.

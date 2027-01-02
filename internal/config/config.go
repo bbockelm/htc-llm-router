@@ -225,6 +225,11 @@ type Model struct {
 	FallbackWhenBusy bool      `knob:"FALLBACK_WHEN_BUSY"`
 	// Fallbacks are the models Fallback names.
 	Fallbacks []*Model
+	// Auto is the tag of a model that answers requests for AutoName while
+	// this model has no ready worker.
+	Auto string `knob:"AUTO"`
+	// AutoModel is the model Auto names.
+	AutoModel *Model
 	// Deployments are listed by tag in LLM_MODEL_<tag>_DEPLOYMENTS.
 	Deployments []*Deployment
 }
@@ -546,6 +551,17 @@ func (c *Config) validate() error {
 				m.Fallbacks = append(m.Fallbacks, fb)
 			}
 		}
+		m.AutoModel = nil
+		if m.Auto != "" {
+			switch a := byTag[strings.ToUpper(m.Auto)]; a {
+			case nil:
+				bad("LLM_MODEL_%s_AUTO: %q is not a model tag in LLM_ROUTER_MODELS", m.Tag, m.Auto)
+			case m:
+				bad("LLM_MODEL_%s_AUTO: a model cannot be its own auto model", m.Tag)
+			default:
+				m.AutoModel = a
+			}
+		}
 		names := map[string]bool{}
 		for j, d := range m.Deployments {
 			if d == nil {
@@ -608,6 +624,11 @@ func (c *Config) validate() error {
 					bad("%s_SUBMIT: submit command %q must be one line", where, k)
 				}
 			}
+		}
+	}
+	for _, m := range c.Models {
+		if n := m.AutoName(); n != "" && seen[n] {
+			bad("LLM_MODEL_%s_AUTO: %q is already a model name or alias", m.Tag, n)
 		}
 	}
 	return errors.Join(errs...)
@@ -771,6 +792,32 @@ func (m *Model) RunsJobs() bool {
 func (c *Config) Model(name string) *Model {
 	for _, m := range c.Models {
 		if m.Name == name || slices.Contains(m.Aliases, name) {
+			return m
+		}
+	}
+	return nil
+}
+
+// AutoSuffix makes a model's AutoName.
+const AutoSuffix = "-auto"
+
+// AutoName is the name clients ask for to get the model, or its AutoModel
+// while it has no ready worker; empty for a model without one.
+func (m *Model) AutoName() string {
+	if m == nil || m.AutoModel == nil {
+		return ""
+	}
+	return m.Name + AutoSuffix
+}
+
+// AutoFor returns the model whose AutoName is name.
+func (c *Config) AutoFor(name string) *Model {
+	base, ok := strings.CutSuffix(name, AutoSuffix)
+	if !ok {
+		return nil
+	}
+	for _, m := range c.Models {
+		if m.Name == base && m.AutoModel != nil {
 			return m
 		}
 	}

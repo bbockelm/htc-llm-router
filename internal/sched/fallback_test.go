@@ -429,3 +429,99 @@ func TestResume(t *testing.T) {
 		f.Resume("gone")
 	})
 }
+
+// autoReq asks for big, and may fall back to small at once, as a request for
+// big's AutoName does.
+func autoReq(user string) *Request {
+	r := fbReq(user, Interactive, "small")
+	r.FallbackAfter = 0
+	return r
+}
+
+// With no worker of big, the request goes to small at once, and counts as
+// demand for big.
+func TestAutoFallsBackAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.worker("small", "s")
+		r := autoReq("a")
+		l := granted(f.wait(t.Context(), r))
+		if l == nil || l.Worker.ID != "s" || r.Model != "small" || r.FellBackFrom() != "big" || l.Waited != 0 {
+			t.Fatalf("got %v as %s from %q", l, r.Model, r.FellBackFrom())
+		}
+		if !slices.Equal(f.moves, []string{"big>small"}) {
+			t.Errorf("events %v", f.moves)
+		}
+		if st := f.Stats("big"); st.Rate[Interactive] <= 0 || st.Demand[0] == nil || st.Demand[0].Rate[Interactive] <= 0 {
+			t.Errorf("big's arrivals %+v, demand %+v", st.Rate, st.Demand)
+		}
+		l.Release(Succeeded)
+	})
+}
+
+// With a ready worker of big, busy or not, the request is big's.
+func TestAutoGoesToAReadyModel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.worker("big", "b")
+		f.worker("small", "s")
+		r := autoReq("a")
+		l := granted(f.wait(t.Context(), r))
+		if l == nil || l.Worker.ID != "b" || r.FellBackFrom() != "" {
+			t.Fatalf("got %v from %q", l, r.FellBackFrom())
+		}
+		got := f.wait(t.Context(), autoReq("b"))
+		time.Sleep(5 * time.Minute)
+		synctest.Wait()
+		if l := granted(got); l != nil {
+			t.Fatalf("fell back to %s from a busy model", l.Worker.ID)
+		}
+		l.Release(Succeeded)
+		synctest.Wait()
+		if l := granted(got); l == nil || l.Worker.ID != "b" {
+			t.Fatalf("got %v", l)
+		}
+		if len(f.moves) != 0 {
+			t.Errorf("events %v", f.moves)
+		}
+	})
+}
+
+// A request whose fallback is full waits for either: here, big's first
+// worker.
+func TestAutoWaitsForEither(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.worker("small", "s")
+		busy := f.busy("small")
+		r := autoReq("a")
+		got := f.wait(t.Context(), r)
+		if l := granted(got); l != nil {
+			t.Fatalf("got %s with small full", l.Worker.ID)
+		}
+		f.worker("big", "b")
+		synctest.Wait()
+		if l := granted(got); l == nil || l.Worker.ID != "b" || r.FellBackFrom() != "" {
+			t.Fatalf("got %v, from %q", l, r.FellBackFrom())
+		}
+		busy.Release(Succeeded)
+	})
+}
+
+// A model that cannot get a worker does not refuse a request that may fall
+// back at once.
+func TestAutoFromAModelWithNoCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.outlook = func(m string) Outlook { return Outlook{Growable: m != "big"} }
+		f.worker("small", "s")
+		r := autoReq("a")
+		if l := granted(f.wait(t.Context(), r)); l == nil || l.Worker.ID != "s" {
+			t.Fatalf("got %v", l)
+		}
+		r = fbReq("b", Interactive, "small")
+		if _, err := f.Acquire(t.Context(), r); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("a request that waits to fall back: %v", err)
+		}
+	})
+}

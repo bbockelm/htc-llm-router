@@ -189,6 +189,32 @@ LLM_MODEL_m_FALLBACK_AFTER = 90s
 	}
 }
 
+func TestAuto(t *testing.T) {
+	c, err := load(t, twoModels+"LLM_MODEL_m_AUTO = SMALL\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, s := c.Model("m"), c.Model("small-chat")
+	if m.AutoModel != s || m.AutoName() != "m-auto" || s.AutoName() != "" {
+		t.Errorf("m auto %v %q, small %q", m.AutoModel, m.AutoName(), s.AutoName())
+	}
+	if c.AutoFor("m-auto") != m || c.AutoFor("small-chat-auto") != nil || c.AutoFor("m") != nil || c.Model("m-auto") != nil {
+		t.Error("AutoFor or Model finds the wrong model")
+	}
+
+	for _, x := range []struct{ extra, want string }{
+		{"LLM_MODEL_m_AUTO = small-chat", `LLM_MODEL_m_AUTO: "small-chat" is not a model tag`},
+		{"LLM_MODEL_m_AUTO = m", "cannot be its own auto model"},
+		{"LLM_MODEL_m_AUTO = tiny\nLLM_MODEL_tiny_NAME = m-auto", `LLM_MODEL_m_AUTO: "m-auto" is already a model name or alias`},
+		{"LLM_MODEL_m_AUTO = tiny\nLLM_MODEL_small_ALIASES = m-auto", `LLM_MODEL_m_AUTO: "m-auto" is already a model name or alias`},
+	} {
+		_, err := load(t, twoModels+x.extra+"\n")
+		if err == nil || !strings.Contains(err.Error(), x.want) {
+			t.Errorf("%s: %v", x.extra, err)
+		}
+	}
+}
+
 const fixed = `
 LLM_ROUTER_STATE_DIR = /s
 LLM_ROUTER_MODELS = gpt

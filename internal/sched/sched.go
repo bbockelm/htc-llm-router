@@ -193,7 +193,9 @@ func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 		return nil, ErrForbidden
 	}
 	out = out.narrow(q.model, r.access)
-	if !r.closed && q.usable(r) == 0 && out.Pending == 0 && !out.Growable {
+	// A request that may fall back at once waits for a fallback instead.
+	atOnce := r.Class == Interactive && !r.started && r.FallbackAfter <= 0 && s.refuge(r) != nil
+	if !r.closed && !atOnce && q.usable(r) == 0 && out.Pending == 0 && !out.Growable {
 		s.mu.Unlock()
 		return nil, ErrUnavailable
 	}
@@ -214,8 +216,9 @@ func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 	r.grant = make(chan *Lease, 1)
 	q.enqueue(r)
 	mayFallBack := r.Class == Interactive && len(r.Fallbacks) > 0 && !r.started
-	if r.closed {
-		// The model can never take it: it may fall back at once.
+	if r.closed || (mayFallBack && r.FallbackAfter <= 0) {
+		// The model can never take it, or the request need not wait: it may
+		// fall back at once.
 		r.due, mayFallBack = true, false
 		s.due[r] = struct{}{}
 	}
