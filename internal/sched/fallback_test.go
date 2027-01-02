@@ -594,3 +594,17 @@ func TestStrandedRequestIsDemandForTheFallback(t *testing.T) {
 		busy.Release(Succeeded)
 	})
 }
+
+// A fallback whose only worker is draining and that cannot get another cannot
+// answer: the request is refused at once.
+func TestAutoWithOnlyADrainingFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.outlook = func(string) Outlook { return Outlook{} }
+		f.worker("small", "s")
+		f.Drain("s")
+		if _, err := f.Acquire(t.Context(), autoReq("a")); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("got %v", err)
+		}
+	})
+}

@@ -62,6 +62,16 @@ func (c Caller) MayUse(m *config.Model) bool {
 	return matches(c.models, m)
 }
 
+// MayUseAuto reports whether the caller may have m's AutoModel answer a
+// request for m's AutoName: it may use the AutoModel, or its token names m's
+// AutoName.
+func (c Caller) MayUseAuto(m *config.Model) bool {
+	if m.AutoModel == nil {
+		return false
+	}
+	return c.MayUse(m.AutoModel) || slices.Contains(c.models, m.AutoName())
+}
+
 // MayWarm reports whether the caller may keep a worker of m running. Only
 // a model it may use.
 func (c Caller) MayWarm(m *config.Model) bool {

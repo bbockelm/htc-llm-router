@@ -112,7 +112,8 @@ func newCall(s *Server, api string, caller auth.Caller, class sched.Class, m *co
 		}
 		for _, fb := range fbs {
 			n := s.Book.EstimateTokens(fb.Name, c.bytes)
-			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength || !caller.MayUse(fb) {
+			may := caller.MayUse(fb) || (auto && caller.MayUseAuto(m))
+			if !slices.Contains(fb.APIs, api) || n > fb.ContextLength || !may {
 				continue
 			}
 			r.Fallbacks = append(r.Fallbacks, sched.Alternative{Model: fb.Name, Prefix: kvhash.Chain(cacheSalt(fb, user), parts...), PromptTokens: n,

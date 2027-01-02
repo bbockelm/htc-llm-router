@@ -230,8 +230,9 @@ answered by the `AUTO` model names that model in its response body and in
 the name or alias of another model, and the `AUTO` model must support one of the
 model's `APIS`.
 
-In an API token's `models` and `warm`, `<name>-auto` stands for `<name>`.
-Warming `<name>-auto` warms `<name>`.
+In an API token's `models`, `<name>-auto` allows `<name>`, and allows the
+`AUTO` model only to answer requests for `<name>-auto`. In `warm`, it stands for
+`<name>`. Warming `<name>-auto` warms `<name>`.
 
 ## Deployments
 

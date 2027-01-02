@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/bbockelm/htc-llm-router/internal/config"
+	"github.com/bbockelm/htc-llm-router/internal/fakeengine"
+	"github.com/bbockelm/htc-llm-router/internal/perf"
 	"github.com/bbockelm/htc-llm-router/internal/sched"
 )
 
@@ -202,5 +204,25 @@ func TestAutoInTokensAndWarm(t *testing.T) {
 	if w := e.do(e.admin, http.MethodPost, "/admin/tokens", map[string]any{"kind": "user", "user": "bob", "models": []string{"small-auto"}},
 		"X-Forwarded-Email", "admin@example.org"); w.Code != http.StatusBadRequest {
 		t.Errorf("a token for small-auto: %d %s", w.Code, w.Body)
+	}
+}
+
+// A token that names big-auto lets small answer requests for big-auto, and
+// not requests for small.
+func TestAutoTokenAllowsTheAutoModelThroughAuto(t *testing.T) {
+	e := newTokenEnv(t)
+	e.s.Config.Model("big").AutoModel = e.s.Config.Model("small")
+	e.s.Sched.AddWorker(&sched.Worker{ID: "small-w", Key: perf.Key{Hardware: "h", Model: "small", Deployment: "d"}, Slots: 1, KVBlocks: 100,
+		Transport: engine{&fakeengine.Engine{PrefillTPS: 1e6, DecodeTPS: 1e6, Slots: 1}}})
+	secret, _ := e.create(map[string]any{"kind": "user", "user": "alice", "models": []string{"big-auto"}})
+	chat := func(model string) *httptest.ResponseRecorder {
+		return e.do(e.api, http.MethodPost, "/v1/chat/completions", map[string]any{"model": model, "max_tokens": 1,
+			"messages": []map[string]string{{"role": "user", "content": "hi"}}}, "Authorization", "Bearer "+secret, "X-HTC-Priority", "interactive")
+	}
+	if w := chat("big-auto"); w.Code != http.StatusOK || w.Header().Get("X-HTC-Model") != "small" || w.Header().Get("X-HTC-Fallback-From") != "big" {
+		t.Errorf("big-auto: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	if w := chat("small"); w.Code != http.StatusForbidden {
+		t.Errorf("small: %d %s", w.Code, w.Body)
 	}
 }

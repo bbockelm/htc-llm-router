@@ -300,8 +300,8 @@ wait:
 func (r *Request) mayUse(w *Worker) bool { return r.access.May(w.only) }
 
 // answerable reports whether one of the request's fallbacks serves its
-// caller and has a worker the caller may use, or can get one. outlooks are
-// the fallbacks' outlooks.
+// caller and has a ready worker the caller may use, or can get one. outlooks
+// are the fallbacks' outlooks.
 func (s *Scheduler) answerable(r *Request, outlooks map[string]Outlook) bool {
 	for _, a := range r.Fallbacks {
 		to := s.models[a.Model]
@@ -313,7 +313,7 @@ func (s *Scheduler) answerable(r *Request, outlooks map[string]Outlook) bool {
 			continue
 		}
 		for _, w := range to.workers {
-			if access.May(w.only) {
+			if w.state == Ready && access.May(w.only) {
 				return true
 			}
 		}
