@@ -559,6 +559,9 @@ func (c *Config) validate() error {
 			case m:
 				bad("LLM_MODEL_%s_AUTO: a model cannot be its own auto model", m.Tag)
 			default:
+				if !slices.ContainsFunc(m.APIs, func(api string) bool { return slices.Contains(a.APIs, api) }) {
+					bad("LLM_MODEL_%s_AUTO: %s supports none of LLM_MODEL_%[1]s_APIS", m.Tag, a.Tag)
+				}
 				m.AutoModel = a
 			}
 		}

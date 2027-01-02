@@ -172,3 +172,35 @@ func TestAutoRestricted(t *testing.T) {
 		}
 	}
 }
+
+// A token may name a model's AutoName, which stands for the model, and
+// warming the AutoName warms the model.
+func TestAutoInTokensAndWarm(t *testing.T) {
+	e := newTokenEnv(t)
+	e.s.Config.Model("big").AutoModel = e.s.Config.Model("small")
+	secret, _ := e.create(map[string]any{"kind": "user", "user": "alice", "models": []string{"big-auto"}, "warm": []string{"big-auto"}})
+	auth := []string{"Authorization", "Bearer " + secret}
+	var v struct{ Data []struct{ ID string } }
+	if err := json.Unmarshal(e.do(e.api, http.MethodGet, "/v1/models", nil, auth...).Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, m := range v.Data {
+		ids = append(ids, m.ID)
+	}
+	if want := []string{"big", "large", "big-auto"}; !slices.Equal(ids, want) {
+		t.Errorf("models %v, want %v", ids, want)
+	}
+	var wr warmResponse
+	w := e.do(e.api, http.MethodPost, "/v1/models/big-auto/warm", map[string]any{"seconds": 60}, auth...)
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &wr) != nil || wr.Model != "big" {
+		t.Errorf("warm big-auto: %d %s", w.Code, w.Body)
+	}
+	if ls := e.s.Leases(); len(ls) != 1 || ls[0].Model != "big" {
+		t.Errorf("leases %+v", ls)
+	}
+	if w := e.do(e.admin, http.MethodPost, "/admin/tokens", map[string]any{"kind": "user", "user": "bob", "models": []string{"small-auto"}},
+		"X-Forwarded-Email", "admin@example.org"); w.Code != http.StatusBadRequest {
+		t.Errorf("a token for small-auto: %d %s", w.Code, w.Body)
+	}
+}

@@ -175,6 +175,14 @@ func (s *Scheduler) limits(c Class) config.ClassLimits {
 // its place in line and is not refused for load.
 func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 	out := s.outlook(r.Model)
+	// The outlook of the fallbacks of a request that may fall back at once.
+	var fbOut map[string]Outlook
+	if r.Class == Interactive && !r.started && r.FallbackAfter <= 0 && len(r.Fallbacks) > 0 {
+		fbOut = make(map[string]Outlook, len(r.Fallbacks))
+		for _, a := range r.Fallbacks {
+			fbOut[a.Model] = s.outlook(a.Model)
+		}
+	}
 	now := time.Now()
 
 	s.mu.Lock()
@@ -193,15 +201,16 @@ func (s *Scheduler) Acquire(ctx context.Context, r *Request) (*Lease, error) {
 		return nil, ErrForbidden
 	}
 	out = out.narrow(q.model, r.access)
-	// A request that may fall back at once waits for a fallback instead.
-	atOnce := r.Class == Interactive && !r.started && r.FallbackAfter <= 0 && s.refuge(r) != nil
+	// A request that may fall back at once to a model that has or can get
+	// a worker for it waits for that instead.
+	atOnce := fbOut != nil && s.answerable(r, fbOut)
 	if !r.closed && !atOnce && q.usable(r) == 0 && out.Pending == 0 && !out.Growable {
 		s.mu.Unlock()
 		return nil, ErrUnavailable
 	}
 	if !r.resubmitted {
 		r.cost = s.book.Cost(r.Model, s.uncached(q, r), r.ExpectedOutput)
-		if err := s.admit(q, r, out); err != nil {
+		if err := s.admit(q, r, out, atOnce); err != nil {
 			if s.events.Throttled != nil {
 				s.events.Throttled(r.Model, r.Class)
 			}
@@ -290,6 +299,41 @@ wait:
 // deployment, or of a restricted one that allows the request's caller.
 func (r *Request) mayUse(w *Worker) bool { return r.access.May(w.only) }
 
+// answerable reports whether one of the request's fallbacks serves its
+// caller and has a worker the caller may use, or can get one. outlooks are
+// the fallbacks' outlooks.
+func (s *Scheduler) answerable(r *Request, outlooks map[string]Outlook) bool {
+	for _, a := range r.Fallbacks {
+		to := s.models[a.Model]
+		if to == nil {
+			continue
+		}
+		access := to.model.Access(r.User, r.Gateway, r.Vouched)
+		if !to.model.Serves(access) {
+			continue
+		}
+		for _, w := range to.workers {
+			if access.May(w.only) {
+				return true
+			}
+		}
+		if o := outlooks[a.Model].narrow(to.model, access); o.Pending > 0 || o.Growable {
+			return true
+		}
+	}
+	return false
+}
+
+// ready reports whether the model has a ready worker the request may use.
+func (q *queue) ready(r *Request) bool {
+	for _, w := range q.workers {
+		if w.state == Ready && r.mayUse(w) {
+			return true
+		}
+	}
+	return false
+}
+
 // usable counts the workers a request may use.
 func (q *queue) usable(r *Request) int {
 	n := 0
@@ -359,15 +403,16 @@ func (s *Scheduler) uncached(q *queue, r *Request) int {
 // admit refuses a request that would wait too long at a model that cannot get
 // more workers. The wait is the user's own: under fairshare, others are served
 // ahead of this request only up to the amount this user has queued. So the users
-// with the most queued are slowed down first.
-func (s *Scheduler) admit(q *queue, r *Request, out Outlook) error {
+// with the most queued are slowed down first. A request that falls back at
+// once from a model with no ready worker for it does not wait there.
+func (s *Scheduler) admit(q *queue, r *Request, out Outlook, atOnce bool) error {
 	lim := s.limits(r.Class)
 	mine := len(q.waiting[r.Class][r.User])
 	wait := s.predictWait(q, r)
 	if mine >= lim.MaxQueued {
 		return &ThrottledError{RetryAfter: retryAfter(wait, 0), Reason: "too many requests waiting for this user"}
 	}
-	if out.Growable || q.usable(r) == 0 {
+	if out.Growable || q.usable(r) == 0 || (atOnce && !q.ready(r)) {
 		return nil
 	}
 	if wait > lim.MaxWait.D() {
@@ -487,15 +532,8 @@ func (s *Scheduler) fallBacks(q *queue, now time.Time) {
 // model whose workers are all busy is only a queue to wait in.
 func (s *Scheduler) fallBack(r *Request, now time.Time) {
 	from := s.models[r.Model]
-	if !r.due || from == nil || !from.queued(r) {
+	if !r.due || from == nil || !from.queued(r) || (!r.FallbackWhenBusy && from.ready(r)) {
 		return
-	}
-	if !r.FallbackWhenBusy {
-		for _, w := range from.workers {
-			if w.state == Ready && r.mayUse(w) {
-				return
-			}
-		}
 	}
 	for _, a := range r.Fallbacks {
 		to := s.models[a.Model]
@@ -530,6 +568,13 @@ func (s *Scheduler) fallBack(r *Request, now time.Time) {
 		}
 		return
 	}
+}
+
+// stranded reports whether a request waits for a fallback because its model
+// has no ready worker it may use: it is due and still queued there.
+func (s *Scheduler) stranded(r *Request) bool {
+	from := s.models[r.Model]
+	return r.due && from != nil && from.queued(r) && !from.ready(r)
 }
 
 // refuge is the first of a request's fallbacks that may take it, for a
@@ -1028,17 +1073,21 @@ func (s *Scheduler) Stats(model string) Stats {
 			st.Oldest[c] = max(st.Oldest[c], now.Sub(rs[0].enqueued))
 			for _, r := range rs {
 				if !r.closed {
+					// The work of one that waits for a fallback is the
+					// fallback's; it still counts as wanting this model.
 					d := demand(r.access)
 					d.Queued[c]++
-					d.QueuedWork[c] += r.cost
+					if !s.stranded(r) || s.refuge(r) == nil {
+						d.QueuedWork[c] += r.cost
+					}
 				}
 			}
 		}
 	}
-	// A request whose own model cannot take it is demand for its first
-	// fallback that can.
+	// A stranded request, whose own model cannot take it or has no ready
+	// worker for it, is demand for its first fallback that serves its caller.
 	for r := range s.due {
-		if a := s.refuge(r); r.closed && a != nil && a.Model == model {
+		if a := s.refuge(r); a != nil && a.Model == model && s.stranded(r) {
 			d := demand(q.model.Access(r.User, r.Gateway, r.Vouched))
 			d.Queued[r.Class]++
 			d.QueuedWork[r.Class] += s.book.Cost(model, a.PromptTokens, a.ExpectedOutput)

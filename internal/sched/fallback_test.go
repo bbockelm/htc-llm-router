@@ -525,3 +525,72 @@ func TestAutoFromAModelWithNoCapacity(t *testing.T) {
 		}
 	})
 }
+
+// A model whose only worker is draining and that cannot get another does not
+// throttle a request that may fall back at once.
+func TestAutoFromADrainingModel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.outlook = func(m string) Outlook { return Outlook{Growable: m != "big"} }
+		f.worker("big", "b")
+		f.Drain("b")
+		f.worker("small", "s")
+		r := autoReq("a")
+		l, err := f.Acquire(t.Context(), r)
+		if err != nil || l.Worker.ID != "s" {
+			t.Fatalf("got %v, %v", l, err)
+		}
+		l.Release(Succeeded)
+	})
+}
+
+// With neither model able to get a worker, the request is refused at once.
+func TestAutoWithNothingToAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.outlook = func(string) Outlook { return Outlook{} }
+		if _, err := f.Acquire(t.Context(), autoReq("a")); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("got %v", err)
+		}
+	})
+}
+
+// A request waiting for a full fallback while its model has no ready worker
+// is the fallback's work; its model still counts it as wanted.
+func TestStrandedRequestIsDemandForTheFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := setupFallback(t)
+		f.worker("small", "s")
+		busy := f.busy("small")
+		ctx := t.Context()
+		got := f.wait(ctx, autoReq("a"))
+		big, small := f.Stats("big").Demand[0], f.Stats("small").Demand[0]
+		if big == nil || big.Queued[Interactive] != 1 || big.QueuedWork[Interactive] != 0 {
+			t.Errorf("big's demand %+v", big)
+		}
+		if small == nil || small.Queued[Interactive] != 1 || small.QueuedWork[Interactive] <= 0 {
+			t.Errorf("small's demand %+v", small)
+		}
+		// A request waiting for big's busy worker is big's alone.
+		f.worker("big", "b")
+		synctest.Wait()
+		l := granted(got)
+		if l == nil || l.Worker.ID != "b" {
+			t.Fatalf("got %v", l)
+		}
+		got = f.wait(ctx, autoReq("c"))
+		big, small = f.Stats("big").Demand[0], f.Stats("small").Demand[0]
+		if big == nil || big.Queued[Interactive] != 1 || big.QueuedWork[Interactive] <= 0 {
+			t.Errorf("big's demand %+v", big)
+		}
+		if small != nil && small.Queued[Interactive] != 0 {
+			t.Errorf("small's demand %+v", small)
+		}
+		l.Release(Succeeded)
+		synctest.Wait()
+		if l := granted(got); l == nil || l.Worker.ID != "b" {
+			t.Fatalf("got %v", l)
+		}
+		busy.Release(Succeeded)
+	})
+}

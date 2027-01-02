@@ -84,7 +84,7 @@ func (c Caller) Access(m *config.Model) config.Access {
 
 func matches(patterns []string, m *config.Model) bool {
 	for _, p := range patterns {
-		if p == "*" || p == m.Name || slices.Contains(m.Aliases, p) {
+		if p == "*" || p == m.Name || slices.Contains(m.Aliases, p) || (p != "" && p == m.AutoName()) {
 			return true
 		}
 	}

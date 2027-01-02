@@ -205,6 +205,7 @@ func TestAuto(t *testing.T) {
 	for _, x := range []struct{ extra, want string }{
 		{"LLM_MODEL_m_AUTO = small-chat", `LLM_MODEL_m_AUTO: "small-chat" is not a model tag`},
 		{"LLM_MODEL_m_AUTO = m", "cannot be its own auto model"},
+		{"LLM_MODEL_m_AUTO = tiny\nLLM_MODEL_tiny_APIS = embeddings", "LLM_MODEL_m_AUTO: tiny supports none of LLM_MODEL_m_APIS"},
 		{"LLM_MODEL_m_AUTO = tiny\nLLM_MODEL_tiny_NAME = m-auto", `LLM_MODEL_m_AUTO: "m-auto" is already a model name or alias`},
 		{"LLM_MODEL_m_AUTO = tiny\nLLM_MODEL_small_ALIASES = m-auto", `LLM_MODEL_m_AUTO: "m-auto" is already a model name or alias`},
 	} {

@@ -135,7 +135,7 @@ func (s *Spec) validate(cfg *config.Config) error {
 	for _, p := range s.Models {
 		if p == "*" {
 			use["*"] = true
-		} else if m := cfg.Model(p); m != nil {
+		} else if m := modelOrAuto(cfg, p); m != nil {
 			use[m.Name] = true
 		} else {
 			return fmt.Errorf("no model %q", p)
@@ -144,7 +144,7 @@ func (s *Spec) validate(cfg *config.Config) error {
 	for _, p := range s.Warm {
 		name := p
 		if p != "*" {
-			m := cfg.Model(p)
+			m := modelOrAuto(cfg, p)
 			if m == nil {
 				return fmt.Errorf("no model %q", p)
 			}
@@ -158,6 +158,14 @@ func (s *Spec) validate(cfg *config.Config) error {
 		return errors.New("give expires_at, or a positive expires_in of at most 100 years, not both")
 	}
 	return nil
+}
+
+// modelOrAuto returns the model with this name, alias or AutoName.
+func modelOrAuto(cfg *config.Config, name string) *config.Model {
+	if m := cfg.Model(name); m != nil {
+		return m
+	}
+	return cfg.AutoFor(name)
 }
 
 // set sorts a list and drops repeats; it is never nil.
